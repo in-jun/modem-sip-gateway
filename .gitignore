@@ -1,0 +1,3 @@
+/modem-sip-gateway
+/dist/
+*.local.json

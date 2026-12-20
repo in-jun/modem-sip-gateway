@@ -1,0 +1,17 @@
+[Unit]
+Description=Modem SIP gateway
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/modem-sip-gateway
+EnvironmentFile=/etc/modem-sip-gateway/env
+LoadCredential=sip-password:/etc/modem-sip-gateway/sip-password
+DynamicUser=yes
+StateDirectory=modem-sip-gateway
+SupplementaryGroups=dialout audio
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
