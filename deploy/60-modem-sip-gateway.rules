@@ -1,8 +1,10 @@
+# Every event but the removal sets these: each one starts afresh, the bind
+# that follows the add too.
+#
 # Keeps the system's modem service from opening the modem's ports.
-ACTION=="add|change", SUBSYSTEM=="usb", ATTRS{idVendor}=="2c7c", ATTRS{idProduct}=="0125", ENV{ID_MM_DEVICE_IGNORE}="1"
+ACTION!="remove", SUBSYSTEM=="usb", ATTRS{idVendor}=="2c7c", ATTRS{idProduct}=="0125", ENV{ID_MM_DEVICE_IGNORE}="1"
 # Lets the gateway, in the group dialout, restart a modem that does not
 # answer: through the modem's QMI control device, and by a reset of its USB
-# port. Every event but the removal sets these, as rules that come before
-# set theirs at every event.
+# port.
 ACTION!="remove", SUBSYSTEM=="usbmisc", KERNEL=="cdc-wdm*", ATTRS{idVendor}=="2c7c", ATTRS{idProduct}=="0125", GROUP="dialout", MODE="0660"
 ACTION!="remove", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="2c7c", ATTR{idProduct}=="0125", GROUP="dialout", MODE="0660"
