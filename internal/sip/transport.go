@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -20,6 +21,9 @@ const (
 	timerT2 = 4 * time.Second
 
 	dialTimeout = 10 * time.Second
+	// otherTimeout is how long a connection to where a peer says it is may
+	// take to open. A call waits for it, and the peer may be mistaken.
+	otherTimeout = 4 * time.Second
 )
 
 // timerTimeout is how long a transaction waits for its end (timers B, F
@@ -38,6 +42,7 @@ type conn struct {
 	stream   net.Conn      // nil for UDP
 	raddr    *net.UDPAddr  // UDP only
 	outbound bool          // a stream this side opened to the server
+	to       string        // where else this side opened the stream to
 	done     chan struct{} // closed when a stream has ended
 	wmu      sync.Mutex
 
@@ -113,15 +118,17 @@ func hostString(ip net.IP) string {
 // lookupSRV finds the SRV records of a service, in the order to try them.
 var lookupSRV = net.DefaultResolver.LookupSRV
 
-// resolve finds the addresses of the server, in the order to try them: the
-// port given in the configuration, else those of the SRV records, else the
-// default port (RFC 3263 section 4.2).
-func (ua *UA) resolve(ctx context.Context) []string {
-	host, port, err := net.SplitHostPort(ua.cfg.Server)
-	if err == nil {
+// resolve finds the addresses of the server, in the order to try them.
+func (ua *UA) resolve(ctx context.Context) []string { return ua.lookup(ctx, ua.cfg.Server) }
+
+// lookup finds the addresses of a host, in the order to try them: the port
+// that is given with it, else those of the SRV records, else the default
+// port (RFC 3263 section 4.2).
+func (ua *UA) lookup(ctx context.Context, host string) []string {
+	if host, port, err := net.SplitHostPort(host); err == nil {
 		return []string{net.JoinHostPort(host, port)}
 	}
-	host = ua.cfg.Server
+	host = strings.Trim(host, "[]")
 	if net.ParseIP(host) == nil {
 		service, proto := "sip", "tcp"
 		switch ua.cfg.Transport {
@@ -138,7 +145,7 @@ func (ua *UA) resolve(ctx context.Context) []string {
 			return addrs
 		}
 	}
-	port = "5060"
+	port := "5060"
 	if ua.cfg.Transport == "tls" {
 		port = "5061"
 	}
@@ -176,7 +183,7 @@ func (ua *UA) flow(ctx context.Context) (*conn, error) {
 	var addr string
 	var err error
 	for _, addr = range addrs {
-		if stream, err = ua.dial(ctx, addr); err == nil {
+		if stream, err = ua.dial(ctx, ua.serverName(), addr); err == nil {
 			break
 		}
 		err = fmt.Errorf("sip: connect to %s: %w", addr, err)
@@ -197,8 +204,16 @@ func (ua *UA) flow(ctx context.Context) (*conn, error) {
 	return c, nil
 }
 
-// dial opens a stream connection to addr.
-func (ua *UA) dial(ctx context.Context, addr string) (net.Conn, error) {
+// serverName returns the name the server's certificate is to have.
+func (ua *UA) serverName() string {
+	if ua.cfg.TLS != nil && ua.cfg.TLS.ServerName != "" {
+		return ua.cfg.TLS.ServerName
+	}
+	return ua.serverHost()
+}
+
+// dial opens a stream connection to addr, whose certificate is to have name.
+func (ua *UA) dial(ctx context.Context, name, addr string) (net.Conn, error) {
 	ctx, cancel := context.WithTimeout(ctx, dialTimeout)
 	defer cancel()
 	d := &net.Dialer{}
@@ -209,10 +224,87 @@ func (ua *UA) dial(ctx context.Context, addr string) (net.Conn, error) {
 	if cfg == nil {
 		cfg = &tls.Config{}
 	}
-	if cfg.ServerName == "" {
-		cfg.ServerName = ua.serverHost()
-	}
+	cfg.ServerName = name
 	return (&tls.Dialer{NetDialer: d, Config: cfg}).DialContext(ctx, "tcp", addr)
+}
+
+// open returns a stream connection to addr that is not the one to the server,
+// opening it if there is none.
+func (ua *UA) open(ctx context.Context, name, addr string) (*conn, error) {
+	to := name + " " + addr
+	ua.acceptedMu.Lock()
+	i := slices.IndexFunc(ua.accepted, func(o *conn) bool { return o.to == to && !isClosed(o.done) })
+	if i >= 0 {
+		defer ua.acceptedMu.Unlock()
+		return ua.accepted[i], nil
+	}
+	ua.acceptedMu.Unlock()
+	stream, err := ua.dial(ctx, name, addr)
+	if err != nil {
+		return nil, err
+	}
+	c := &conn{ua: ua, stream: stream, to: to, done: make(chan struct{})}
+	ua.take(c)
+	return c, nil
+}
+
+// reach returns the connection to where uri says requests go. It is over the
+// transport of the trunk, whatever uri names: there is no other here. flow is
+// the connection to the server, or nil. An address that means something only
+// in the network or on the host of who names it, which is at named, is not
+// taken: here it leads nowhere, or to somebody else.
+func (ua *UA) reach(ctx context.Context, uri URI, named net.IP, flow *conn) (*conn, error) {
+	ctx, cancel := context.WithTimeout(ctx, otherTimeout)
+	defer cancel()
+	host := uri.Host
+	if uri.Port != 0 {
+		host = net.JoinHostPort(strings.Trim(host, "[]"), strconv.Itoa(uri.Port))
+	}
+	if uri.Host == "" {
+		return nil, fmt.Errorf("sip: %s names no host", uri)
+	}
+	err := fmt.Errorf("sip: %s has no address", host)
+	for _, addr := range ua.lookup(ctx, host) {
+		var a *net.UDPAddr // of a stream too: an address and a port
+		if a, err = net.ResolveUDPAddr("udp", addr); err != nil {
+			continue
+		}
+		if flow != nil {
+			ip, port := flow.remote()
+			if ip.Equal(a.IP) && port == a.Port {
+				return flow, nil
+			}
+		}
+		if scope(a.IP) < scope(named) {
+			err = fmt.Errorf("sip: %s is an address of the peer's own", a.IP)
+			continue
+		}
+		if ua.cfg.Transport == "udp" {
+			return &conn{ua: ua, raddr: a}, nil
+		}
+		var c *conn
+		if c, err = ua.open(ctx, strings.Trim(uri.Host, "[]"), a.String()); err == nil {
+			return c, nil
+		}
+	}
+	return nil, err
+}
+
+// shared is the address space between a provider and its customers (RFC 6598).
+var shared = &net.IPNet{IP: net.IPv4(100, 64, 0, 0).To4(), Mask: net.CIDRMask(10, 32)}
+
+// scope returns how far ip means the same: on its host, on its link, in its
+// network or everywhere.
+func scope(ip net.IP) int {
+	switch {
+	case ip.IsLoopback() || ip.IsUnspecified():
+		return 0
+	case ip.IsLinkLocalUnicast():
+		return 1
+	case ip.IsPrivate() || shared.Contains(ip):
+		return 2
+	}
+	return 3
 }
 
 // readStream reads messages from a stream connection until it fails.
@@ -280,12 +372,12 @@ func (ua *UA) readUDP() {
 	}
 }
 
-// maxAccepted is how many connections others opened are kept. A peer keeps
-// its connections open for as long as it likes (RFC 3261 section 18), so
-// one more than that closes the one that was silent the longest.
+// maxAccepted is how many connections but the one to the server are kept. A
+// peer keeps its connections open for as long as it likes (RFC 3261 section
+// 18), so one more than that closes the one that was silent the longest.
 const maxAccepted = 64
 
-// admit takes a connection another opened among those that are kept.
+// admit takes a connection among those that are kept.
 func (ua *UA) admit(c *conn) {
 	ua.acceptedMu.Lock()
 	defer ua.acceptedMu.Unlock()
@@ -324,13 +416,17 @@ func (ua *UA) accept(l net.Listener) {
 			}
 			continue
 		}
-		c := &conn{ua: ua, stream: stream, done: make(chan struct{})}
-		c.heard.Store(time.Now().UnixNano())
-		ua.admit(c)
-		ua.wg.Add(2)
-		go ua.readStream(c)
-		go ua.closeWithUA(c)
+		ua.take(&conn{ua: ua, stream: stream, done: make(chan struct{})})
 	}
+}
+
+// take begins to read from a connection that is not the one to the server.
+func (ua *UA) take(c *conn) {
+	c.heard.Store(time.Now().UnixNano())
+	ua.admit(c)
+	ua.wg.Add(2)
+	go ua.readStream(c)
+	go ua.closeWithUA(c)
 }
 
 // listen opens the UDP socket or the stream listener.

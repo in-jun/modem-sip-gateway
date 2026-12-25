@@ -62,7 +62,7 @@ type UA struct {
 	listenPort int
 
 	acceptedMu sync.Mutex
-	accepted   []*conn // the connections others opened
+	accepted   []*conn // the connections but the one to the server
 	flowMu     sync.Mutex
 	out        *conn
 	flowLost   chan struct{}
@@ -674,6 +674,8 @@ type serverTx struct {
 	mu    sync.Mutex
 	last  []byte
 	final bool
+	other *conn         // where responses go since c has ended
+	known bool          // the request is from the server or proved the trunk's credentials
 	acked chan struct{} // closed by the ACK of a final response that is no 2xx
 	once  sync.Once
 }
@@ -699,10 +701,47 @@ func (tx *serverTx) respond(m *Message) {
 		})
 	}
 	tx.mu.Unlock()
-	tx.c.write(raw)
+	tx.write(raw)
 	if tx.req.Method == INVITE && m.Status >= 300 && !tx.c.reliable() {
 		go tx.repeat(raw)
 	}
+}
+
+// write sends a response over the connection the request came from. If that
+// has ended, it goes over a new one to where the request came from and the
+// port its Via names, or else to the host the Via names (RFC 3261 section
+// 18.2.2). That host is for who is known to name: others could have this side
+// connect to whom they like.
+func (tx *serverTx) write(raw []byte) {
+	tx.mu.Lock()
+	c := tx.c
+	if tx.other != nil {
+		c = tx.other
+	}
+	tx.mu.Unlock()
+	if c.write(raw) == nil || !c.reliable() {
+		return
+	}
+	via, err := ParseVia(tx.req.Values("Via")[0])
+	if err != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), otherTimeout)
+	defer cancel()
+	from := tx.c.remoteIP()
+	hosts := []string{hostString(from)}
+	if tx.known {
+		hosts = append(hosts, via.Host)
+	}
+	for _, host := range hosts {
+		if c, err = tx.ua.reach(ctx, URI{Host: host, Port: via.Port}, from, nil); err == nil && c.write(raw) == nil {
+			tx.mu.Lock()
+			tx.other = c
+			tx.mu.Unlock()
+			return
+		}
+	}
+	tx.ua.log.Debug("a response could not be sent", "error", fmt.Sprint(err))
 }
 
 // repeat sends the final response that refuses an INVITE again and again
@@ -889,6 +928,7 @@ func (ua *UA) handle(tx *serverTx) {
 	if !tx.c.outbound && !ua.authenticate(tx) {
 		return
 	}
+	tx.known = true
 	if ua.unsupported(tx) {
 		return
 	}

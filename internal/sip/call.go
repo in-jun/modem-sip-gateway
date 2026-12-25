@@ -445,7 +445,7 @@ func (d *Call) awaitACK(tx *serverTx, raw []byte) {
 		case <-d.ua.closed:
 			return
 		case <-retransmit:
-			tx.c.write(raw)
+			tx.write(raw)
 			if interval *= 2; interval > timerT2 {
 				interval = timerT2
 			}
