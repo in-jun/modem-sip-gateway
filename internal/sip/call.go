@@ -136,7 +136,7 @@ func (d *Call) handle(tx *serverTx) {
 		// as it is (RFC 3261 section 14.2).
 		d.mu.Lock()
 		changes := len(m.Body) > 0 && !bytes.Equal(m.Body, d.RemoteSDP)
-		if contact, err := ParseAddr(m.Get("Contact")); err == nil && !changes {
+		if contact, err := parseTarget(m.Get("Contact")); err == nil && !changes {
 			d.target = contact.URI.String() // where the peer is reached from now on (section 12.2.2)
 		}
 		d.mu.Unlock()
@@ -288,7 +288,7 @@ func (ua *UA) newIncoming(tx *serverTx) {
 	target, err2 := ParseURI(m.URI)
 	// The Contact is where the caller is reached for the rest of the call
 	// (RFC 3261 section 8.1.1.8).
-	_, err3 := ParseAddr(m.Get("Contact"))
+	_, err3 := parseTarget(m.Get("Contact"))
 	if err != nil || err2 != nil || err3 != nil {
 		tx.reply(400, "Bad Request")
 		return
@@ -358,7 +358,7 @@ func (in *Incoming) Answer(answer []byte) (*Call, error) {
 			local: r.Get("To"), remote: m.Get("From"), target: m.URI,
 			routes: m.Values("Record-Route"), RemoteSDP: in.Offer, Source: in.Source, localSDP: answer,
 			remoteSeq: seq, acked: make(chan struct{}), done: make(chan struct{})}
-		if contact, e := ParseAddr(m.Get("Contact")); e == nil {
+		if contact, e := parseTarget(m.Get("Contact")); e == nil {
 			d.target = contact.URI.String()
 		}
 		in.ua.mu.Lock()
@@ -418,7 +418,7 @@ func (tx *clientTx) establish(resp *Message) {
 		local: tx.req.Get("From"), remote: resp.Get("To"), target: tx.req.URI,
 		RemoteSDP: resp.Body, localSDP: tx.req.Body, localSeq: seq, keep: tx.keep,
 		acked: make(chan struct{}), done: make(chan struct{})}
-	if contact, err := ParseAddr(resp.Get("Contact")); err == nil {
+	if contact, err := parseTarget(resp.Get("Contact")); err == nil {
 		d.target = contact.URI.String()
 	}
 	rr := resp.Values("Record-Route")

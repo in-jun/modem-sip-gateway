@@ -214,7 +214,14 @@ func Read(r *bufio.Reader, blank func()) (*Message, error) {
 			blank()
 		}
 	}
-	m, err := parseHead(line, func() (string, error) { return readLine(r) })
+	size := len(line)
+	m, err := parseHead(line, func() (string, error) {
+		line, err := readLine(r)
+		if size += len(line); size > maxMessageLen {
+			return "", errors.New("sip: message too long")
+		}
+		return line, err
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -482,6 +489,9 @@ func (u URI) Param(name string) (string, bool) {
 }
 
 func (u URI) String() string {
+	if u.Scheme == "tel" {
+		return "tel:" + u.User + u.Params
+	}
 	var b strings.Builder
 	b.WriteString(u.Scheme)
 	b.WriteByte(':')
@@ -549,8 +559,35 @@ func ParseAddr(s string) (Addr, error) {
 			uri, a.Params = s[:i], s[i:]
 		}
 	}
+	uri = strings.TrimSpace(uri)
+	if scheme, number, _ := strings.Cut(uri, ":"); strings.EqualFold(scheme, "tel") && telephone(number) {
+		// A telephone number (RFC 3966) names a party as a SIP URI does.
+		a.URI.Scheme = "tel"
+		if i := strings.Index(number, ";"); i >= 0 {
+			number, a.URI.Params = number[:i], number[i:]
+		}
+		a.URI.User = number
+		return a, nil
+	}
 	var err error
-	a.URI, err = ParseURI(strings.TrimSpace(uri))
+	a.URI, err = ParseURI(uri)
+	return a, err
+}
+
+// telephone reports whether s is what a tel URI has after its scheme: digits
+// with separators, or a local number, and parameters (RFC 3966 section 3).
+func telephone(s string) bool {
+	number, params, _ := strings.Cut(s, ";")
+	return number != "" && strings.Trim(number, "+0123456789-.()*#ABCDEFabcdef") == "" && !strings.ContainsAny(params, "<> \"")
+}
+
+// parseTarget parses a Contact value, whose URI is where requests go and so
+// is a SIP one.
+func parseTarget(s string) (Addr, error) {
+	a, err := ParseAddr(s)
+	if err == nil && a.URI.Scheme == "tel" {
+		err = errors.New("sip: a contact that is no SIP address")
+	}
 	return a, err
 }
 

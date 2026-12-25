@@ -717,7 +717,7 @@ func (tx *serverTx) reply(status int, reason string) {
 // ---- receiving ----
 
 func (ua *UA) receive(m *Message, c *conn) {
-	via, err := ParseVia(m.Get("Via"))
+	via, err := ParseVia(m.Values("Via")[0])
 	if err != nil {
 		return
 	}
@@ -827,7 +827,7 @@ func (ua *UA) authenticate(tx *serverTx) bool {
 func (ua *UA) handle(tx *serverTx) {
 	m := tx.req
 	if m.Method == CANCEL {
-		via, _ := ParseVia(m.Get("Via"))
+		via, _ := ParseVia(m.Values("Via")[0])
 		inviteKey := txKey(via.Param("branch"), INVITE) + "|" + via.Host + ":" + strconv.Itoa(via.Port)
 		ua.mu.Lock()
 		in := ua.incoming[inviteKey]
