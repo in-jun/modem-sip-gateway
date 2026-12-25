@@ -5,6 +5,7 @@ package mms
 
 import (
 	"encoding/base64"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"mime"
@@ -41,6 +42,7 @@ const (
 	fieldSubject         = 0x16
 	fieldTo              = 0x17
 	fieldTransactionID   = 0x18
+	fieldRetrieveStatus  = 0x19
 )
 
 // version is the version of the encoding that is written: 1.2.
@@ -192,12 +194,16 @@ func decodeText(b []byte, charset int) (string, bool) {
 			return string(b), true
 		}
 	case charsetUCS2, charsetUTF16:
-		if len(b) >= 2 && b[0] == 0xfe && b[1] == 0xff {
-			b = b[2:]
+		var order binary.ByteOrder = binary.BigEndian
+		if len(b) >= 2 && b[0] == 0xff && b[1] == 0xfe {
+			order = binary.LittleEndian
 		}
 		u := make([]uint16, len(b)/2)
 		for i := range u {
-			u[i] = uint16(b[2*i])<<8 | uint16(b[2*i+1])
+			u[i] = order.Uint16(b[2*i:])
+		}
+		if len(u) > 0 && u[0] == 0xfeff { // the byte order mark
+			u = u[1:]
 		}
 		return string(utf16.Decode(u)), true
 	}
@@ -325,6 +331,7 @@ type headers struct {
 	delivery      int    // X-Mms-Status
 	status        int    // X-Mms-Response-Status
 	statusText    string // X-Mms-Response-Text
+	retrieve      int    // X-Mms-Retrieve-Status; 0 if there is none
 	contentType   string
 	body          []byte // what follows the content type, which is the last header
 }
@@ -361,6 +368,8 @@ func parseHeaders(data []byte) (*headers, error) {
 			h.delivery = int(r.byte())
 		case fieldResponseStatus:
 			h.status = int(r.byte())
+		case fieldRetrieveStatus:
+			h.retrieve = int(r.byte())
 		case fieldResponseText:
 			h.statusText = r.encodedString()
 		case fieldFrom:
@@ -381,7 +390,8 @@ func parseHeaders(data []byte) (*headers, error) {
 
 // The well-known media types that appear in messages (WSP table 40).
 var mediaTypes = map[int]string{
-	0x02: "text/html", 0x03: "text/plain", 0x0b: "multipart/mixed", 0x0c: "multipart/form-data", 0x0f: "multipart/alternative",
+	0x02: "text/html", 0x03: "text/plain", 0x06: "text/x-vcalendar", 0x07: "text/x-vcard",
+	0x0b: "multipart/*", 0x0c: "multipart/mixed", 0x0d: "multipart/form-data", 0x0e: "multipart/byteranges", 0x0f: "multipart/alternative",
 	0x1d: "image/gif", 0x1e: "image/jpeg", 0x1f: "image/tiff", 0x20: "image/png", 0x21: "image/vnd.wap.wbmp",
 	0x23: "application/vnd.wap.multipart.mixed", 0x26: "application/vnd.wap.multipart.alternative",
 	0x27: "application/xml", 0x28: "text/xml", 0x33: "application/vnd.wap.multipart.related", 0x3e: "application/vnd.wap.mms-message",
@@ -478,6 +488,12 @@ func pushed(data []byte) (*headers, error) {
 	return parseHeaders(r.b)
 }
 
+// retrieveOK is the X-Mms-Retrieve-Status of a message that is there.
+const retrieveOK = 0x80
+
+// ErrNotRetrieved means the centre answered without the message.
+var ErrNotRetrieved = errors.New("mms: the centre did not give the message")
+
 // ParseMessage decodes a retrieved message.
 func ParseMessage(data []byte) (*Message, error) {
 	h, err := parseHeaders(data)
@@ -486,6 +502,9 @@ func ParseMessage(data []byte) (*Message, error) {
 	}
 	if h.messageType != typeRetrieveConf {
 		return nil, fmt.Errorf("mms: message type %d is not a retrieved message", h.messageType)
+	}
+	if h.retrieve != 0 && h.retrieve != retrieveOK {
+		return nil, fmt.Errorf("%w: status %#x", ErrNotRetrieved, h.retrieve)
 	}
 	m := &Message{ID: h.messageID, From: h.from, Subject: h.subject}
 	if !strings.Contains(h.contentType, "multipart") {

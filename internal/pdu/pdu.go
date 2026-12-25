@@ -27,9 +27,12 @@ type Ports struct {
 
 // Deliver is a received message (SMS-DELIVER).
 type Deliver struct {
-	From   string // "+" marks an international number
-	Time   time.Time
-	Text   string // for a text message
+	From string // "+" marks an international number
+	Time time.Time
+	Text string // for a text message
+	// Units is the text of a message in UCS-2 as it came: a character of two
+	// of them may be split between the parts of a concatenated message.
+	Units  []uint16
 	Data   []byte // for an 8-bit data message
 	Concat *Concat
 	Ports  *Ports
@@ -107,6 +110,10 @@ const (
 // section 4).
 func coding(dcs byte) (int, error) {
 	switch {
+	case dcs == 0x84:
+		// Reserved, and what networks in Korea mark text in KS C 5601 with:
+		// its octets, which nothing here converts, go on as they are.
+		return coding8bit, nil
 	case dcs&0xc0 == 0x00, dcs&0xc0 == 0x40: // general, and automatic deletion
 		if dcs&0x20 != 0 {
 			return 0, errors.New("pdu: compressed text is not supported")
@@ -202,7 +209,7 @@ func ParseDeliver(hexPDU string) (*Deliver, error) {
 		for i := range u {
 			u[i] = uint16(b[2*i])<<8 | uint16(b[2*i+1])
 		}
-		d.Text = string(utf16.Decode(u))
+		d.Units, d.Text = u, string(utf16.Decode(u))
 	}
 	return d, nil
 }

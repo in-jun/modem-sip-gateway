@@ -207,6 +207,15 @@ func TestBadNumbers(t *testing.T) {
 	}
 }
 
+// Text in KS C 5601 is not in the default alphabet, though its coding is a
+// reserved one: its octets are kept.
+func TestTextInKSC5601(t *testing.T) {
+	d, err := ParseDeliver("00040B818010325476F80084" + "62210251040163" + "04" + "B0A1B3AA")
+	if err != nil || d.Text != "" || string(d.Data) != "\xb0\xa1\xb3\xaa" {
+		t.Fatalf("%+v, %v", d, err)
+	}
+}
+
 // A status report tells of the message with its reference: received,
 // given up, or still tried. A text asks for one with one bit.
 func TestStatusReport(t *testing.T) {
