@@ -93,3 +93,53 @@ func TestCancelAfterAnswer(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// The called side says BYE once it has the ACK, not before (RFC 3261 section
+// 15). An ACK to the side that called means nothing.
+func TestByeWaitsForACK(t *testing.T) {
+	p := newStreamServer(t)
+	s := newSide(t, Config{Transport: "tcp", Server: p.addr, Username: "a"})
+	p.send(request(INVITE, "z9hG4bKwait", "<sip:1@test>;tag=p", "<sip:2@test>", "wait", 1))
+	call, err := recv(t, s.invites, "INVITE").Answer([]byte("answer"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ok := p.status(200, 2*time.Second)
+	if err := call.Bye(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	for wait := time.After(300 * time.Millisecond); ; {
+		select {
+		case m := <-p.got:
+			if m.Method == BYE {
+				t.Fatal("BYE before the ACK")
+			}
+			continue
+		case <-wait:
+		}
+		break
+	}
+	p.send(request(ACK, "z9hG4bKwait2", ok.Get("From"), ok.Get("To"), "wait", 1))
+	for {
+		if m := recv(t, p.got, "BYE"); m.Method == BYE {
+			p.send(m.Response(200, "OK", ""))
+			break
+		}
+	}
+	closed(t, call.Done(), "the end of the call")
+
+	go s.ua.Invite(context.Background(), "1", "2", []byte("offer"), nil)
+	var inv *Message
+	for inv == nil || inv.Method != INVITE {
+		inv = recv(t, p.got, "INVITE")
+	}
+	answer := inv.Response(200, "OK", "x")
+	answer.Add("Contact", "<sip:2@127.0.0.1>")
+	p.send(answer)
+	for recv(t, p.got, "ACK").Method != ACK {
+	}
+	p.send(request(ACK, "z9hG4bKstray", answer.Get("To"), answer.Get("From"), inv.Get("Call-ID"), 1))
+	p.send(request(BYE, "z9hG4bKend", answer.Get("To"), answer.Get("From"), inv.Get("Call-ID"), 2))
+	for recv(t, p.got, "the answer to BYE").Status != 200 {
+	}
+}

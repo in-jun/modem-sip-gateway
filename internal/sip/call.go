@@ -33,6 +33,8 @@ type Call struct {
 	remoteSeq uint32
 	ack       *Message // UAC: the ACK of the 2xx, kept to answer retransmissions
 	ackBranch string   // the branch it went with: each copy is the same request
+	called    bool     // this side took the call
+	leaving   bool     // it is to be ended once its ACK is there
 	acked     chan struct{}
 	ackOnce   sync.Once
 
@@ -95,6 +97,19 @@ func (d *Call) Bye(ctx context.Context) error {
 		return nil
 	default:
 	}
+	// The called side may not say BYE before it has the ACK (RFC 3261 section
+	// 15): awaitACK does then.
+	d.mu.Lock()
+	if d.called && !isClosed(d.acked) {
+		d.leaving = true
+		d.mu.Unlock()
+		return nil
+	}
+	d.mu.Unlock()
+	return d.bye(ctx)
+}
+
+func (d *Call) bye(ctx context.Context) error {
 	defer d.end("local hangup")
 	req := d.request(BYE, d.nextSeq())
 	_, err := d.ua.roundTrip(ctx, req, d.nextSeq, nil, nil)
@@ -392,7 +407,7 @@ func (in *Incoming) Answer(answer []byte) (*Call, error) {
 		d = &Call{ua: in.ua, callID: m.Get("Call-ID"), localTag: in.toTag, remoteTag: in.From.Param("tag"),
 			local: r.Get("To"), remote: m.Get("From"), target: m.URI,
 			routes: m.Values("Record-Route"), RemoteSDP: in.Offer, Source: in.Source, localSDP: answer,
-			remoteSeq: seq, acked: make(chan struct{}), done: make(chan struct{})}
+			remoteSeq: seq, called: true, acked: make(chan struct{}), done: make(chan struct{})}
 		if contact, e := parseTarget(m.Get("Contact")); e == nil {
 			d.target = contact.URI.String()
 		}
@@ -408,7 +423,8 @@ func (in *Incoming) Answer(answer []byte) (*Call, error) {
 }
 
 // awaitACK retransmits the 2xx, over any transport, until the ACK arrives,
-// and ends the call if it never does (RFC 3261 section 13.3.1.4).
+// and ends the call if it never does (RFC 3261 section 13.3.1.4), or if this
+// side wants to.
 func (d *Call) awaitACK(tx *serverTx, raw []byte) {
 	defer d.ua.wg.Done()
 	interval := timerT1
@@ -417,6 +433,12 @@ func (d *Call) awaitACK(tx *serverTx, raw []byte) {
 		retransmit := time.After(interval)
 		select {
 		case <-d.acked:
+			d.mu.Lock()
+			leaving := d.leaving
+			d.mu.Unlock()
+			if leaving {
+				d.byeNow()
+			}
 			return
 		case <-d.done:
 			return
@@ -428,11 +450,24 @@ func (d *Call) awaitACK(tx *serverTx, raw []byte) {
 				interval = timerT2
 			}
 		case <-deadline:
-			ctx, cancel := context.WithTimeout(context.Background(), timerTimeout)
-			d.Bye(ctx)
-			cancel()
+			d.byeNow()
 			return
 		}
+	}
+}
+
+func (d *Call) byeNow() {
+	ctx, cancel := context.WithTimeout(context.Background(), timerTimeout)
+	defer cancel()
+	d.bye(ctx)
+}
+
+func isClosed(ch <-chan struct{}) bool {
+	select {
+	case <-ch:
+		return true
+	default:
+		return false
 	}
 }
 

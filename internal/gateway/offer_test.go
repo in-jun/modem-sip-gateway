@@ -171,11 +171,20 @@ func TestNoAnswerToTheOffer(t *testing.T) {
 	}
 }
 
-// The far end hangs up before the trunk has answered the offer.
+// The far end hangs up before the trunk has answered the offer. The BYE waits
+// for the ACK (RFC 3261 section 15).
 func TestHangupBeforeTheAnswer(t *testing.T) {
 	r, p := newTrunkByHand(t, false)
-	p.offered(r)
+	ok := p.offered(r)
 	r.modem.set()
-	p.bye()
 	eventually(t, "the line to be free", func() bool { return r.gw.current() == nil })
+	select {
+	case m := <-p.got:
+		if m.Method == sip.BYE {
+			t.Fatal("BYE before the ACK")
+		}
+	default:
+	}
+	p.request(sip.ACK, "ack", ok.Get("To"), "1", nil)
+	p.bye()
 }
