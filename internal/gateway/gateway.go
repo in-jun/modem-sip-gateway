@@ -91,6 +91,9 @@ const (
 	callPoll = time.Second
 	// toneQueue is how many digits may wait to be sent.
 	toneQueue = 32
+	// reports is how many status reports may wait for the one that sends
+	// texts: one for each message reference there is.
+	reports = 256
 )
 
 // call is the one call a line can carry.
@@ -131,18 +134,25 @@ type Gateway struct {
 	// sends them.
 	statuses chan string
 	idle     chan struct{} // a call has ended
-	outbox   chan outgoing
-	ref      uint8 // concatenation reference of the last long message
+	outbox   chan outgoing // texts
+	posts    chan outgoing // multimedia messages
+	ref      uint8         // concatenation reference of the last long message
 	// awaited holds, by message reference, the sent texts whose status
 	// reports are waited for.
 	awaited map[uint8]*awaited
 	// retrieved holds, by location, the multimedia messages that were
 	// fetched and wait to be delivered, so that each is fetched once.
 	retrieved map[string]Message
-	// tries counts, by location, the failed retrievals; kept holds the
-	// locations that are not tried any more.
-	tries map[string]int
+	// tries holds, by location, the failed retrievals; kept the locations
+	// that are not tried any more.
+	tries map[string]try
 	kept  map[string]bool
+	// partial holds since when the missing parts of a long text are waited
+	// for.
+	partial map[string]time.Time
+	// given holds when the messages that were delivered lately were, by
+	// what was stored of them.
+	given map[string]time.Time
 }
 
 // New returns a gateway whose trunk is described by trunk.
@@ -154,8 +164,8 @@ func New(cfg Config, trunk sip.Config) (*Gateway, error) {
 	if err != nil {
 		return nil, err
 	}
-	g := &Gateway{cfg: cfg, plan: plan, log: cfg.Logger, stored: make(chan struct{}, 1), statuses: make(chan string), idle: make(chan struct{}, 1), outbox: make(chan outgoing, outboxSize),
-		retrieved: map[string]Message{}, tries: map[string]int{}, kept: map[string]bool{}, awaited: map[uint8]*awaited{}}
+	g := &Gateway{cfg: cfg, plan: plan, log: cfg.Logger, stored: make(chan struct{}, 1), statuses: make(chan string, reports), idle: make(chan struct{}, 1), outbox: make(chan outgoing, outboxSize), posts: make(chan outgoing, outboxSize),
+		retrieved: map[string]Message{}, tries: map[string]try{}, kept: map[string]bool{}, awaited: map[uint8]*awaited{}, given: map[string]time.Time{}}
 	trunk.OnInvite = g.onInvite
 	trunk.OnMessage = g.onMessage
 	trunk.Logger = cfg.Logger
@@ -170,8 +180,21 @@ func New(cfg Config, trunk sip.Config) (*Gateway, error) {
 // Start starts the trunk side.
 func (g *Gateway) Start() error { return g.ua.Start() }
 
-// Close stops the trunk side.
-func (g *Gateway) Close() { g.ua.Close() }
+// Close stops the trunk side and gives up the messages that wait to be
+// sent. It is called once Serve has returned.
+func (g *Gateway) Close() {
+	g.ua.Close()
+	for {
+		select {
+		case out := <-g.outbox:
+			g.sent(out, "", errClosed)
+		case out := <-g.posts:
+			g.sent(out, "", errClosed)
+		default:
+			return
+		}
+	}
+}
 
 // Trunk returns the SIP user agent of the trunk.
 func (g *Gateway) Trunk() *sip.UA { return g.ua }
@@ -213,7 +236,8 @@ func (g *Gateway) Serve(ctx context.Context, m Modem) error {
 			case modem.StatusReported:
 				select {
 				case g.statuses <- ev.PDU:
-				case <-ctx.Done():
+				default: // calls do not wait for texts
+					g.log.Warn("status report dropped: too many are waiting")
 				}
 				continue
 			}

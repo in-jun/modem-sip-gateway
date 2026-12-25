@@ -29,6 +29,7 @@ type fakeModem struct {
 	events   chan modem.Event
 	commands chan string
 	stored   []string
+	keeps    int // how many deletions are refused
 	sent     []string
 	sendErr  error
 	pages    map[string][]byte
@@ -106,8 +107,12 @@ func (f *fakeModem) Messages(context.Context) ([]modem.Message, error) {
 }
 func (f *fakeModem) DeleteMessage(_ context.Context, index int) error {
 	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.keeps > 0 {
+		f.keeps--
+		return &at.Error{Command: "AT+CMGD", Result: "ERROR"}
+	}
 	f.stored[index] = ""
-	f.mu.Unlock()
 	return nil
 }
 func (f *fakeModem) SendMessage(_ context.Context, p string, _ int) (int, error) {

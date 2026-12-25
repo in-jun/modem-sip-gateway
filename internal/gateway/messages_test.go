@@ -54,7 +54,16 @@ func asDeliverAt(t *testing.T, from, text string, ref uint8, at time.Time) []str
 	return out
 }
 
+// during sets a variable for the time of a test, which is before what reads
+// it is started.
+func during[T any](t *testing.T, v *T, value T) {
+	old := *v
+	*v = value
+	t.Cleanup(func() { *v = old })
+}
+
 func TestTextFromModemToTrunk(t *testing.T) {
+	during(t, &partsWait, time.Second)
 	texts := make(chan string, 4)
 	refuse := make(chan int, 1)
 	r := newRigWith(t, false, func(peer *sip.Config, gw *Config) {
@@ -91,9 +100,16 @@ func TestTextFromModemToTrunk(t *testing.T) {
 	}
 	eventually(t, "the parts to be deleted", func() bool { return r.modem.left() == 0 })
 
-	// A long text whose other parts never came is delivered as it is.
+	// A long text whose other parts never came is delivered as it is, once
+	// they were waited for here: that the centre held it does not count.
 	old := asDeliverAt(t, "0109", long, 3, time.Now().Add(-time.Hour))
 	r.modem.store(old[0])
+	select {
+	case got := <-texts:
+		t.Fatalf("a part was delivered at once: %q", got)
+	case <-time.After(partsWait + 200*time.Millisecond):
+	}
+	r.gw.messageStored() // as the next minute would
 	if got := within(t, texts, "partial MESSAGE"); !strings.HasPrefix(long, strings.TrimPrefix(got, "+82109>+821000000000:")) || len(got) < 60 {
 		t.Fatalf("text = %q", got)
 	}
@@ -185,6 +201,7 @@ func dataParts(data []byte, ref byte) []string {
 }
 
 func TestMultimediaMessage(t *testing.T) {
+	during(t, &fetchAgain, []time.Duration{0, 0})
 	got := make(chan Message, 2)
 	var refusing, refused atomic.Bool
 	var refusedID atomic.Value
@@ -265,6 +282,7 @@ func TestMultimediaMessage(t *testing.T) {
 		t.Fatalf("%+v", m)
 	}
 	eventually(t, "only the notification to be left", func() bool { return r.modem.left() == 1 })
+	tries := 1 + len(fetchAgain)
 	gone := func() (n int) {
 		r.modem.mu.Lock()
 		defer r.modem.mu.Unlock()
@@ -275,13 +293,13 @@ func TestMultimediaMessage(t *testing.T) {
 		}
 		return n
 	}
-	for range 2 * fetches {
+	for range 2 * tries {
 		before := gone()
 		r.gw.messageStored()
-		eventually(t, "the next try", func() bool { return gone() > before || gone() == fetches })
+		eventually(t, "the next try", func() bool { return gone() > before || gone() == tries })
 	}
 	time.Sleep(50 * time.Millisecond)
-	if gone() != fetches || r.modem.left() != 1 {
+	if gone() != tries || r.modem.left() != 1 {
 		t.Fatalf("fetched %d times, %d left", gone(), r.modem.left())
 	}
 
@@ -292,7 +310,7 @@ func TestMultimediaMessage(t *testing.T) {
 	if m = within(t, got, "the notification"); m.Port != 2948 || !bytes.Equal(m.Data, push) || len(m.Media) != 0 {
 		t.Fatalf("%+v", m)
 	}
-	if n := len(r.modem.fetched); n != 1+fetches {
+	if n := len(r.modem.fetched); n != 1+tries {
 		t.Fatalf("%d fetches: %q", n, r.modem.fetched)
 	}
 }
