@@ -94,14 +94,14 @@ func (s *streamServer) status(low int, d time.Duration) *Message {
 
 func request(method, branch, from, to, callID string, seq int) *Message {
 	m := &Message{Method: method, URI: "sip:2@127.0.0.1"}
-	m.Add("Via", "SIP/2.0/TCP 127.0.0.1:5060;branch="+branch)
+	m.Add("Via", "SIP/2.0/TCP 127.0.0.1:9;branch="+branch)
 	m.Add("Max-Forwards", "70")
 	m.Add("From", from)
 	m.Add("To", to)
 	m.Add("Call-ID", callID)
 	m.Add("CSeq", fmt.Sprintf("%d %s", seq, method))
 	if method == INVITE {
-		m.Add("Contact", "<sip:1@127.0.0.1:5060;transport=tcp>")
+		m.Add("Contact", "<sip:1@127.0.0.1:9;transport=tcp>")
 	}
 	return m
 }
@@ -283,7 +283,7 @@ func TestCancelWithViasInOneField(t *testing.T) {
 // A request from a stranger gets one 401 and leaves nothing behind (RFC
 // 3261 section 26.3.2.4).
 func TestOneChallenge(t *testing.T) {
-	b := newSide(t, Config{Transport: "udp", Server: "127.0.0.9:5060", Listen: "127.0.0.1:0", Username: "b", Password: "secret"})
+	b := newSide(t, Config{Transport: "udp", Server: "127.0.0.9:9", Listen: "127.0.0.1:0", Username: "b", Password: "secret"})
 	p := newRawPeer(t)
 	to := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: b.ua.LocalPort()}
 	send := func(i int) {
@@ -580,7 +580,7 @@ func TestCancelledInviteIsForgotten(t *testing.T) {
 		t.Errorf("transactions left for good: %v", left)
 	}
 	ok := inv.Response(200, "OK", "late")
-	ok.Add("Contact", "<sip:2@127.0.0.1>")
+	ok.Add("Contact", "<sip:2@127.0.0.1:9>")
 	p.conn.WriteToUDP(ok.Marshal(), from)
 	time.Sleep(200 * time.Millisecond)
 	s.ua.mu.Lock()
@@ -648,7 +648,7 @@ func (l *flakyListener) Accept() (net.Conn, error) {
 
 // One failed accept does not end the listener for good.
 func TestAcceptGoesOn(t *testing.T) {
-	ua, err := New(Config{Transport: "tcp", Server: "127.0.0.9:5060", Username: "a"})
+	ua, err := New(Config{Transport: "tcp", Server: "127.0.0.9:9", Username: "a"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -676,11 +676,12 @@ type stuckConn struct {
 func (c *stuckConn) Write(b []byte) (int, error)      { return len(b) / 2, context.DeadlineExceeded }
 func (c *stuckConn) SetWriteDeadline(time.Time) error { return nil }
 func (c *stuckConn) Close() error                     { c.closed.Store(true); return nil }
+func (c *stuckConn) RemoteAddr() net.Addr             { return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)} }
 
 // A response of which a part was written ends the connection: whatever
 // follows would be read as the rest of it.
 func TestPartOfAResponse(t *testing.T) {
-	ua, _ := New(Config{Transport: "tcp", Server: "127.0.0.9:5060", Username: "a"})
+	ua, _ := New(Config{Transport: "tcp", Server: "127.0.0.9:9", Username: "a"})
 	stuck := &stuckConn{}
 	tx := &serverTx{ua: ua, req: request(OPTIONS, "z9hG4bKpart", "<sip:1@test>;tag=p", "<sip:2@test>", "part", 1), c: &conn{ua: ua, stream: stuck, done: make(chan struct{})}}
 	tx.reply(200, "OK")

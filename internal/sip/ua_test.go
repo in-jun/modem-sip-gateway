@@ -274,7 +274,6 @@ func TestCredentials(t *testing.T) {
 			t.Fatalf("err = %v", err)
 		}
 		// The call path answers the same challenge.
-		a.ua.cfg.Password = "secret"
 		bg(t, func() { recv(t, b.invites, "INVITE").Answer([]byte("answer")) })
 		call, err := a.ua.Invite(context.Background(), "1", "2", []byte("offer"), nil)
 		if err != nil {
@@ -286,7 +285,7 @@ func TestCredentials(t *testing.T) {
 
 func TestRefusedWithoutCredentials(t *testing.T) {
 	// b has no credentials to ask a request for.
-	b := newSide(t, Config{Transport: "udp", Server: "127.0.0.9:5060", Listen: "127.0.0.1:0", Username: "b"})
+	b := newSide(t, Config{Transport: "udp", Server: "127.0.0.9:9", Listen: "127.0.0.1:0", Username: "b"})
 	a := newSide(t, Config{Transport: "udp", Server: fmt.Sprintf("127.0.0.1:%d", b.ua.LocalPort()), Username: "a"})
 	err := a.ua.SendMessage(context.Background(), "x", "", "y", "text/plain", []byte("hi"))
 	var se *StatusError
@@ -334,16 +333,16 @@ func registrar(t *testing.T, auth *Authenticator, registered chan<- string) net.
 				registered <- m.Get("Contact")
 				contact, _ := ParseAddr(m.Get("Contact"))
 				inv := &Message{Method: INVITE, URI: contact.URI.String(), Body: []byte("offer")}
-				inv.Add("Via", "SIP/2.0/TCP 127.0.0.1:5060;branch=z9hG4bKregistrar1")
+				inv.Add("Via", "SIP/2.0/TCP 127.0.0.1:9;branch=z9hG4bKregistrar1")
 				inv.Add("From", "<sip:pbx@test>;tag=p1")
 				inv.Add("To", "<sip:gw@test>")
 				inv.Add("Call-ID", "registrar-call")
 				inv.Add("CSeq", "1 INVITE")
-				inv.Add("Contact", "<sip:pbx@127.0.0.1:5060;transport=tcp>")
+				inv.Add("Contact", "<sip:pbx@127.0.0.1:9;transport=tcp>")
 				stream.Write(inv.Marshal())
 			case m.Status == 200:
 				ack := &Message{Method: ACK, URI: "sip:gw@test"}
-				ack.Add("Via", "SIP/2.0/TCP 127.0.0.1:5060;branch=z9hG4bKregistrar2")
+				ack.Add("Via", "SIP/2.0/TCP 127.0.0.1:9;branch=z9hG4bKregistrar2")
 				ack.Add("From", m.Get("From"))
 				ack.Add("To", m.Get("To"))
 				ack.Add("Call-ID", m.Get("Call-ID"))
@@ -380,7 +379,7 @@ func TestRegisterThenCallOverTheSameConnection(t *testing.T) {
 	if err := call.Bye(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if got := recv(t, registered, "BYE"); got != "bye:sip:pbx@127.0.0.1:5060;transport=tcp" {
+	if got := recv(t, registered, "BYE"); got != "bye:sip:pbx@127.0.0.1:9;transport=tcp" {
 		t.Fatalf("BYE went to %q", got)
 	}
 }
@@ -580,7 +579,7 @@ func (p *rawPeer) next(d time.Duration) (*Message, *net.UDPAddr) {
 // The response that refuses an INVITE over UDP is sent again until its ACK
 // arrives (RFC 3261 section 17.2.1).
 func TestRefusalIsRepeatedUntilAcknowledged(t *testing.T) {
-	b := newSide(t, Config{Transport: "udp", Server: "127.0.0.9:5060", Listen: "127.0.0.1:0", Username: "b"})
+	b := newSide(t, Config{Transport: "udp", Server: "127.0.0.9:9", Listen: "127.0.0.1:0", Username: "b"})
 	p := newRawPeer(t)
 	to := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: b.ua.LocalPort()}
 	invite := &Message{Method: INVITE, URI: "sip:b@127.0.0.1"}
@@ -651,7 +650,7 @@ func TestEachSuccessIsAcknowledged(t *testing.T) {
 // The connections others open are kept up to a number: one more closes the
 // one that was silent the longest, and those that speak stay.
 func TestAcceptedConnectionsAreBounded(t *testing.T) {
-	b := newSide(t, Config{Transport: "tcp", Server: "127.0.0.9:5060", Listen: "127.0.0.1:0", Username: "b"})
+	b := newSide(t, Config{Transport: "tcp", Server: "127.0.0.9:9", Listen: "127.0.0.1:0", Username: "b"})
 	addr := fmt.Sprintf("127.0.0.1:%d", b.ua.LocalPort())
 	open := func() net.Conn {
 		t.Helper()
@@ -712,7 +711,7 @@ func TestReInvite(t *testing.T) {
 			t.Helper()
 			seq := call.nextSeq()
 			req := call.request(INVITE, seq)
-			req.Add("Contact", "<sip:1@127.0.0.1>")
+			req.Add("Contact", "<sip:1@127.0.0.1:9>")
 			if body != "" {
 				req.Add("Content-Type", "application/sdp")
 				req.Body = []byte(body)
@@ -746,7 +745,7 @@ func TestReInvite(t *testing.T) {
 
 // An INVITE that does not say where its sender is reached is refused.
 func TestInviteWithoutContact(t *testing.T) {
-	b := newSide(t, Config{Transport: "udp", Server: "127.0.0.9:5060", Listen: "127.0.0.1:0", Username: "line", Password: "secret"})
+	b := newSide(t, Config{Transport: "udp", Server: "127.0.0.9:9", Listen: "127.0.0.1:0", Username: "line", Password: "secret"})
 	a := newSide(t, Config{Transport: "udp", Server: fmt.Sprintf("127.0.0.1:%d", b.ua.LocalPort()), Username: "line", Password: "secret"})
 	req := &Message{Method: INVITE, URI: "sip:2@test"}
 	req.Add("Max-Forwards", "70")
@@ -784,7 +783,7 @@ func TestFromAndTransport(t *testing.T) {
 
 // The refusal of a request tells of its own method only.
 func TestRefusalIsOfItsMethod(t *testing.T) {
-	ua, err := New(Config{Transport: "udp", Server: "127.0.0.1:5060", Username: "line"})
+	ua, err := New(Config{Transport: "udp", Server: "127.0.0.1:9", Username: "line"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -822,7 +821,7 @@ func TestNextServerAddress(t *testing.T) {
 	}
 	for _, tr := range []string{"tcp", "udp"} {
 		t.Run(tr, func(t *testing.T) {
-			b := newSide(t, Config{Transport: tr, Server: "127.0.0.9:5060", Listen: "127.0.0.1:0", Username: "line", Password: "secret"})
+			b := newSide(t, Config{Transport: tr, Server: "127.0.0.9:9", Listen: "127.0.0.1:0", Username: "line", Password: "secret"})
 			live = uint16(b.ua.LocalPort())
 			ua, err := New(Config{Transport: tr, Server: "trunk.test", Username: "line", Password: "secret"})
 			if err != nil {

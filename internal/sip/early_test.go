@@ -134,7 +134,7 @@ func TestByeWaitsForACK(t *testing.T) {
 		inv = recv(t, p.got, "INVITE")
 	}
 	answer := inv.Response(200, "OK", "x")
-	answer.Add("Contact", "<sip:2@127.0.0.1>")
+	answer.Add("Contact", "<sip:2@127.0.0.1:9>")
 	p.send(answer)
 	for recv(t, p.got, "ACK").Method != ACK {
 	}

@@ -62,7 +62,7 @@ func (p *trunkByHand) request(method, branch, to string, seq string, body []byte
 	m.Add("To", to)
 	m.Add("Call-ID", "no-offer")
 	m.Add("CSeq", seq+" "+method)
-	m.Add("Contact", "<sip:peer@127.0.0.1>")
+	m.Add("Contact", "<sip:peer@127.0.0.1:9>")
 	if body != nil {
 		m.Add("Content-Type", "application/sdp")
 	}
