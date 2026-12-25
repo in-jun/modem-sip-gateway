@@ -100,6 +100,38 @@ func sentFor(t *testing.T, down int) []rtp.Packet {
 	return packets
 }
 
+// stalled is a device that loses 300 ms of audio before its third frame.
+type stalled struct {
+	keyed
+	reads int
+}
+
+func (s *stalled) Read(frames []int16) error {
+	if s.reads++; s.reads == 3 {
+		time.Sleep(300 * time.Millisecond)
+	}
+	return s.keyed.Read(frames)
+}
+
+func (s *stalled) Xruns() int { return min(s.reads/3, 1) }
+
+// Lost audio is not sent, and the time it took shows in the timestamps
+// (RFC 3550 section 5.1).
+func TestTimestampsAfterOverrun(t *testing.T) {
+	m, err := newMedia()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.close()
+	m.remote.Store(m.rtcp.LocalAddr().(*net.UDPAddr))
+	m.codec, m.lastSeen = g711.PCMU, time.Now()
+	start := m.ts
+	m.send(&stalled{keyed: keyed{after: 5}})
+	if lost := (m.ts - start) / frame; lost < 5+13 || lost > 5+30 {
+		t.Errorf("5 frames and 300 ms of loss are %d frames in the timestamps", lost)
+	}
+}
+
 // A key is told from its start to its end in packets with the timestamp of
 // the start and a duration that grows; the last one is sent three times, a
 // packet's time apart (RFC 4733 sections 2.5.1.1 to 2.5.1.4).

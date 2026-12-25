@@ -70,7 +70,6 @@ type media struct {
 	sessionID   uint64
 	sentPackets uint32
 	sentOctets  uint32
-	lastRTP     uint32
 	seq         uint16 // of the next packet
 	ts          uint32
 
@@ -108,10 +107,12 @@ func newMedia() (*media, error) {
 			b.Close()
 			return nil, err
 		}
+		// The sequence starts in the lower half of its numbers, so that it does
+		// not wrap before the peer has heard it (RFC 4568 section 6.4).
 		var r [20]byte
 		rand.Read(r[:])
 		return &media{rtp: a, rtcp: b, port: port, key: key, playout: playout.New(),
-			seq: binary.BigEndian.Uint16(r[16:]), ts: binary.BigEndian.Uint32(r[4:]),
+			seq: binary.BigEndian.Uint16(r[16:]) & 0x7fff, ts: binary.BigEndian.Uint32(r[4:]),
 			ssrc: binary.BigEndian.Uint32(r[0:]), sessionID: uint64(binary.BigEndian.Uint32(r[4:])),
 			cname: hex.EncodeToString(r[8:16])}, nil
 	}
@@ -393,10 +394,19 @@ func (m *media) send(capture Audio) error {
 	}
 	nextReport := time.Now().Add(rtcpInterval)
 	first := true
+	lost, read := capture.Xruns(), time.Now()
 	for {
 		if err := capture.Read(pcm); err != nil {
 			return fmt.Errorf("gateway: audio capture: %w", err)
 		}
+		// Audio the device had to drop took its time all the same: the
+		// timestamps go on with the clock (RFC 3550 section 5.1).
+		now := time.Now()
+		if n := capture.Xruns(); n != lost {
+			lost = n
+			m.ts += uint32(max(now.Sub(read)/(20*time.Millisecond)-1, 0)) * frame
+		}
+		read = now
 		var key byte
 		if m.events {
 			key = keys.Write(pcm)
@@ -456,7 +466,7 @@ func (m *media) send(capture Audio) error {
 			m.sentOctets += uint32(len(p.Payload))
 		}
 		m.ts += frame
-		if now := time.Now(); now.After(nextReport) {
+		if now.After(nextReport) {
 			nextReport = now.Add(rtcpInterval)
 			m.mu.Lock()
 			idle := now.Sub(m.lastSeen)
@@ -464,7 +474,6 @@ func (m *media) send(capture Audio) error {
 			if idle > mediaTimeout {
 				return errors.New("gateway: nothing received from the peer")
 			}
-			m.lastRTP = m.ts
 			m.sendRTCP(false)
 		}
 	}
@@ -479,7 +488,7 @@ func (m *media) sendRTCP(bye bool) {
 	m.mu.Lock()
 	report := m.receiver.Report(now)
 	m.mu.Unlock()
-	sender := &rtp.SenderInfo{Time: now, Timestamp: m.lastRTP, Packets: m.sentPackets, Octets: m.sentOctets}
+	sender := &rtp.SenderInfo{Time: now, Timestamp: m.ts, Packets: m.sentPackets, Octets: m.sentOctets}
 	b := rtp.AppendReport(nil, m.ssrc, sender, report, m.cname)
 	if bye {
 		b = rtp.AppendBye(b, m.ssrc)
@@ -487,11 +496,40 @@ func (m *media) sendRTCP(bye bool) {
 	m.write(b, true)
 }
 
+// events tells the events of a stream apart. Every packet of one event has
+// the timestamp of its start.
+type events struct {
+	any         bool
+	ssrc, start uint32
+	last        rtp.Event
+}
+
+// lateEvent is how far before the last event one is late; one before that is
+// of a sender that started its timestamps again.
+const lateEvent = 5 * clockRate
+
+// next returns the digit of an event that begins with the packet, or 0.
+func (v *events) next(p *rtp.Packet) byte {
+	e, err := rtp.ParseEvent(p.Payload)
+	same := v.any && p.SSRC == v.ssrc
+	if back := int32(v.start - p.Timestamp); err != nil || same && back > 0 && back < lateEvent {
+		return 0 // of an event before the last
+	}
+	begins := !same || p.Timestamp != v.start
+	// An event too long for the duration there is room for goes on in a part
+	// that begins where the one before ended (RFC 4733 section 2.5.1.3).
+	goesOn := same && !v.last.End && e.Code == v.last.Code && p.Timestamp-v.start == math.MaxUint16
+	v.any, v.ssrc, v.start, v.last = true, p.SSRC, p.Timestamp, e
+	if !begins || goesOn {
+		return 0
+	}
+	return e.Digit()
+}
+
 // receive handles what arrives on one socket.
 func (m *media) receive(conn *net.UDPConn, onTone func(byte)) error {
-	buf := make([]byte, 1500)
-	var lastEvent uint32
-	haveEvent := false
+	buf := make([]byte, 2048) // 200 ms of audio (RFC 3551 section 4.2), encrypted
+	var keys events
 	remote := &m.remote
 	if conn == m.rtcp {
 		remote = &m.remoteRTCP
@@ -540,16 +578,11 @@ func (m *media) receive(conn *net.UDPConn, onTone func(byte)) error {
 		m.source = from.String()
 		m.mu.Unlock()
 		if m.events && p.PayloadType == m.eventPT {
-			e, err := rtp.ParseEvent(p.Payload)
-			// Every packet of one event has the timestamp of its start.
-			if err == nil && (!haveEvent || p.Timestamp != lastEvent) {
-				haveEvent, lastEvent = true, p.Timestamp
-				if d := e.Digit(); d != 0 {
-					m.mu.Lock()
-					m.keysIn++
-					m.mu.Unlock()
-					onTone(d)
-				}
+			if d := keys.next(&p); d != 0 {
+				m.mu.Lock()
+				m.keysIn++
+				m.mu.Unlock()
+				onTone(d)
 			}
 			continue
 		}

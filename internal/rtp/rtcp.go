@@ -2,6 +2,7 @@ package rtp
 
 import (
 	"encoding/binary"
+	"math"
 	"time"
 )
 
@@ -127,7 +128,7 @@ type Receiver struct {
 	cycles   uint32
 	received uint32
 	jitter   float64
-	transit  int64
+	transit  uint32
 
 	expectedPrior uint32
 	receivedPrior uint32
@@ -157,13 +158,12 @@ func (r *Receiver) Update(p *Packet, arrival time.Time, clockRate int) {
 	}
 	r.received++
 
-	transit := arrival.UnixNano()*int64(clockRate)/1e9 - int64(p.Timestamp)
+	// In the width of the timestamp, which wraps.
+	rate := int64(clockRate)
+	transit := uint32(arrival.Unix()*rate+int64(arrival.Nanosecond())*rate/1e9) - p.Timestamp
 	if r.received > 1 {
-		d := transit - r.transit
-		if d < 0 {
-			d = -d
-		}
-		r.jitter += (float64(d) - r.jitter) / 16
+		d := math.Abs(float64(int32(transit - r.transit)))
+		r.jitter += (d - r.jitter) / 16
 	}
 	r.transit = transit
 }
