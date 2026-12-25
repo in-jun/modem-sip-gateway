@@ -18,7 +18,7 @@ var ErrNoWay = errors.New("modem: no way to restart it is left")
 // the mildest: the command of 3GPP TS 27.007 section 8.2, the model's own
 // way, and a reset of the USB port. It returns the name of the way that was
 // tried, and ErrNoWay once way is past the last.
-func Restart(ctx context.Context, dev Device, way int) (string, error) {
+func Restart(ctx context.Context, profile Profile, dev Device, way int) (string, error) {
 	ways := []struct {
 		name string
 		do   func() error
@@ -34,11 +34,11 @@ func Restart(ctx context.Context, dev Device, way int) (string, error) {
 		defer cancel()
 		return c.Run(ctx, "AT+CFUN=1,1")
 	}}}
-	if dev.Profile.Restart != nil {
+	if profile.Restart != nil {
 		ways = append(ways, struct {
 			name string
 			do   func() error
-		}{dev.Profile.RestartName, func() error { return dev.Profile.Restart(dev) }})
+		}{profile.RestartName, func() error { return profile.Restart(dev) }})
 	}
 	ways = append(ways, struct {
 		name string

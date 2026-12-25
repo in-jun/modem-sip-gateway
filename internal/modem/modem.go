@@ -19,10 +19,6 @@ import (
 
 // Profile holds what is specific to a modem model.
 type Profile struct {
-	// USBID is the USB vendor:product ID, and ATInterface the number of the
-	// USB interface that carries AT commands.
-	USBID       string
-	ATInterface int
 	// Init is sent, in order, after the commands every modem gets.
 	Init []string
 	// USBAudioInit is sent after Init, and VoiceOn before a call is answered
@@ -53,17 +49,12 @@ type Profile struct {
 	Cause func(report string) int
 }
 
-// Profiles are the models that are known.
-var Profiles = []Profile{Quectel}
-
 // Quectel is the profile of the Quectel EC2x/EG2x family. "^DSCI" tells
 // that the state of a call changed, which is then read with "+CLCC" (3GPP
 // TS 27.007 section 7.18) as it always is: the notification only says when
 // to ask. "+QPCMV=1,2" routes voice to the USB audio interface.
 var Quectel = Profile{
-	USBID:       "2c7c:0125",
-	ATInterface: 2,
-	Init:        []string{"AT^DSCI=1"},
+	Init: []string{"AT^DSCI=1"},
 	// The gains are in units of 1/8192: digital audio passes unchanged. The
 	// defaults amplify for an analog handset.
 	USBAudioInit: []string{"AT+QMIC=8192,8192", "AT+QRXGAIN=8192"},

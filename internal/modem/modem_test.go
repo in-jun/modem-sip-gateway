@@ -239,42 +239,48 @@ func TestCallCommands(t *testing.T) {
 	}
 }
 
-func TestDiscover(t *testing.T) {
-	sys := t.TempDir()
+func TestLocate(t *testing.T) {
+	root := t.TempDir()
 	mk := func(path, content string) {
 		t.Helper()
-		full := filepath.Join(sys, path)
+		full := filepath.Join(root, path)
 		os.MkdirAll(filepath.Dir(full), 0o755)
-		if content == "" {
-			os.MkdirAll(full, 0o755)
-		} else if err := os.WriteFile(full, []byte(content+"\n"), 0o644); err != nil {
+		if err := os.WriteFile(full, []byte(content+"\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
 	}
-	mk("bus/usb/devices/3-1/idVendor", "2c7c")
-	mk("bus/usb/devices/3-1/idProduct", "0125")
-	mk("bus/usb/devices/3-1/3-1:1.2/bInterfaceNumber", "02")
-	mk("bus/usb/devices/3-1/3-1:1.2/ttyUSB2", "")
-	mk("bus/usb/devices/3-1/3-1:1.3/bInterfaceNumber", "03")
-	mk("bus/usb/devices/3-1/3-1:1.3/ttyUSB3", "")
-	mk("bus/usb/devices/3-1/3-1:1.5/bInterfaceNumber", "05")
-	mk("bus/usb/devices/3-1/3-1:1.5/sound/card2", "")
-	mk("bus/usb/devices/3-1/3-1:1.4/bInterfaceNumber", "04")
-	mk("bus/usb/devices/3-1/3-1:1.4/usbmisc/cdc-wdm0", "")
-	mk("bus/usb/devices/3-1/busnum", "3")
-	mk("bus/usb/devices/3-1/devnum", "33")
-	mk("bus/usb/devices/1-4/idVendor", "8087")
-	mk("bus/usb/devices/1-4/idProduct", "0026")
-	got, err := Discover(sys)
-	if err != nil {
-		t.Fatal(err)
+	link := func(to, path string) {
+		t.Helper()
+		full := filepath.Join(root, path)
+		os.MkdirAll(filepath.Dir(full), 0o755)
+		if err := os.Symlink(filepath.Join(root, to), full); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if len(got) != 1 || got[0].TTY != "/dev/ttyUSB2" || got[0].Card != 2 || got[0].Profile.USBID != Quectel.USBID ||
-		got[0].Control != "/dev/cdc-wdm0" || got[0].USB != "/dev/bus/usb/003/033" {
-		t.Fatalf("devices = %+v", got)
+	mk("dev/ttyUSB2", "")
+	mk("dev/ttyS0", "")
+	link("dev/ttyUSB2", "dev/serial/by-id/modem")
+	mk("sys/devices/usb3/devnum", "1")
+	mk("sys/devices/usb3/3-1/busnum", "3")
+	mk("sys/devices/usb3/3-1/devnum", "33")
+	mk("sys/devices/usb3/3-1/3-1:1.2/ttyUSB2/dev", "188:2")
+	mk("sys/devices/usb3/3-1/3-1:1.4/usbmisc/cdc-wdm0/dev", "180:0")
+	mk("sys/devices/usb3/3-1/3-1:1.5/sound/card2/id", "modem")
+	mk("sys/devices/usb3/3-2/3-2:1.0/sound/card3/id", "another")
+	mk("sys/devices/serial0/type", "4")
+	link("sys/devices/usb3/3-1/3-1:1.2/ttyUSB2", "sys/class/tty/ttyUSB2/device")
+	link("sys/devices/serial0", "sys/class/tty/ttyS0/device")
+	sys, dev := filepath.Join(root, "sys"), filepath.Join(root, "dev")
+	for port, want := range map[string]Device{
+		"serial/by-id/modem": {TTY: filepath.Join(dev, "ttyUSB2"), Card: 2, Control: "/dev/cdc-wdm0", USB: "/dev/bus/usb/003/033"},
+		"ttyS0":              {TTY: filepath.Join(dev, "ttyS0"), Card: -1},
+	} {
+		if got, err := Locate(sys, filepath.Join(dev, port)); err != nil || got != want {
+			t.Errorf("%s: %+v, %v", port, got, err)
+		}
 	}
-	if _, err := discover(sys, Profile{USBID: "2c7c"}); err == nil {
-		t.Fatal("bad USB ID accepted")
+	if _, err := Locate(sys, filepath.Join(dev, "ttyUSB9")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("a port that is not there: %v", err)
 	}
 }
 

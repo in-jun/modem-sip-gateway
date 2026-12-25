@@ -40,6 +40,7 @@ type options struct {
 	apiListen, webhookURL, mmsc         string
 	mediaFrom                           string
 	srtp                                bool
+	modem                               string
 	audioCard                           int
 	logLevel                            string
 }
@@ -62,6 +63,7 @@ func parse(args []string) (*options, error) {
 	fs.StringVar(&o.webhookURL, "webhook-url", "", "URL that events are posted to")
 	fs.BoolVar(&o.srtp, "srtp", false, "require media encryption")
 	fs.StringVar(&o.mediaAddress, "media-address", "", "address the server sends media to, if not the local one")
+	fs.StringVar(&o.modem, "modem", "", "AT command port of the modem, as named in /dev/serial/by-id (required)")
 	fs.IntVar(&o.audioCard, "audio-card", -1, "ALSA card of the call audio, if not the modem's own")
 	fs.StringVar(&o.logLevel, "log-level", "info", "debug, info, warn or error")
 	var err error
@@ -82,8 +84,8 @@ func parse(args []string) (*options, error) {
 	if fs.NArg() > 0 { // the flags after it would not be seen
 		return nil, fmt.Errorf("unexpected argument %q", fs.Arg(0))
 	}
-	if o.server == "" || o.number == "" {
-		return nil, errors.New("-sip-server and -number are required")
+	if o.server == "" || o.number == "" || o.modem == "" {
+		return nil, errors.New("-sip-server, -number and -modem are required")
 	}
 	return o, nil
 }
@@ -236,7 +238,7 @@ func run() error {
 	defer stop()
 	var silent modem.Silence
 	for ctx.Err() == nil {
-		dev, answered, err := serve(ctx, gw, o.audioCard, &card, log)
+		dev, answered, err := serve(ctx, gw, o.modem, o.audioCard, &card, log)
 		if ctx.Err() != nil {
 			break
 		}
@@ -247,7 +249,7 @@ func run() error {
 		case errors.Is(err, at.ErrTimeout):
 			// The modem is there and does not answer.
 			for restart := silent.Another(); restart; {
-				name, err := modem.Restart(ctx, dev, silent.Way())
+				name, err := modem.Restart(ctx, modem.Quectel, dev, silent.Way())
 				if errors.Is(err, modem.ErrNoWay) {
 					silent.Over()
 					break
@@ -267,17 +269,13 @@ func run() error {
 	return nil
 }
 
-// serve finds the modem, opens it and handles its calls until it fails. It
-// returns the modem it found and whether that answered.
-func serve(ctx context.Context, gw *gateway.Gateway, audioCard int, card *atomic.Int32, log *slog.Logger) (dev modem.Device, answered bool, err error) {
-	devices, err := modem.Discover("/sys")
+// serve opens the modem at tty and handles its calls until it fails. It
+// returns where the modem is and whether it answered.
+func serve(ctx context.Context, gw *gateway.Gateway, tty string, audioCard int, card *atomic.Int32, log *slog.Logger) (dev modem.Device, answered bool, err error) {
+	dev, err = modem.Locate("/sys", tty)
 	if err != nil {
 		return dev, false, err
 	}
-	if len(devices) == 0 {
-		return dev, false, errors.New("no modem found")
-	}
-	dev = devices[0]
 	usbAudio := audioCard < 0
 	if usbAudio {
 		if dev.Card < 0 {
@@ -291,7 +289,7 @@ func serve(ctx context.Context, gw *gateway.Gateway, audioCard int, card *atomic
 		return dev, false, err
 	}
 	openCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	m, err := modem.Open(openCtx, port, dev.Profile, usbAudio, func(sent bool, line string) {
+	m, err := modem.Open(openCtx, port, modem.Quectel, usbAudio, func(sent bool, line string) {
 		log.Debug("at", "sent", sent, "line", line)
 	})
 	cancel()

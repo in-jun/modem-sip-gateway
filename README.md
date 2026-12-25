@@ -15,6 +15,7 @@ go build ./cmd/modem-sip-gateway
 ```sh
 modem-sip-gateway -sip-server sip.example.com -sip-transport tls -sip-register \
     -sip-username line1 -number +821012345678 \
+    -modem /dev/serial/by-id/usb-Quectel_EG25-G_0123456789ABCDEF-if02-port0 \
     -api-listen 127.0.0.1:8080 -webhook-url http://127.0.0.1:9000/events
 ```
 
