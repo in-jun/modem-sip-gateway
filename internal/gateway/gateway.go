@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sync"
 	"time"
 
@@ -105,7 +106,9 @@ type call struct {
 	state    chan modem.CallState // the latest state at the modem
 	gone     chan struct{}        // closed when the modem no longer has the call
 	atModem  bool                 // the modem has the call: false until a call to dial is dialed
+	dialed   time.Time            // when the modem took the number to dial
 	index    int                  // the modem's number for the call; 0 until it is known
+	active   bool                 // the modem had the call as active: it does not ring again
 	goneOnce sync.Once
 }
 
@@ -153,6 +156,9 @@ type Gateway struct {
 	// given holds when the messages that were delivered lately were, by
 	// what was stored of them.
 	given map[string]time.Time
+	// unknown is since when the modem cannot tell its calls; zero if it can.
+	// Only Serve uses it.
+	unknown time.Time
 }
 
 // New returns a gateway whose trunk is described by trunk.
@@ -203,8 +209,9 @@ func (g *Gateway) Trunk() *sip.UA { return g.ua }
 // returns once no call is left.
 func (g *Gateway) Serve(ctx context.Context, m Modem) error {
 	ctx, cancel := context.WithCancel(ctx)
+	g.unknown = time.Time{}
 	g.mu.Lock()
-	g.modem, g.serving = m, ctx
+	g.serving = ctx
 	g.mu.Unlock()
 	texts := make(chan struct{})
 	go func() {
@@ -247,6 +254,10 @@ func (g *Gateway) Serve(ctx context.Context, m Modem) error {
 		if err != nil {
 			return err
 		}
+		// The trunk's calls are taken once it is known what the modem has.
+		g.mu.Lock()
+		g.modem = m
+		g.mu.Unlock()
 		if busy {
 			timer.Reset(callPoll)
 		} else {
@@ -255,14 +266,23 @@ func (g *Gateway) Serve(ctx context.Context, m Modem) error {
 	}
 }
 
+// unknownWait is how long a modem may not know its calls, as it does while
+// one ends, before it is taken for one that fails.
+var unknownWait = time.Minute
+
 // poll reads the modem's calls and applies them to the current call, or
 // starts one for a call that is coming in.
 func (g *Gateway) poll(ctx context.Context, m Modem) (busy bool, err error) {
 	calls, err := m.Calls(ctx)
-	if errors.Is(err, modem.ErrCallsUnknown) {
-		return g.current() != nil, nil // the next poll tells
+	if !errors.Is(err, modem.ErrCallsUnknown) {
+		g.unknown = time.Time{}
+	} else if g.unknown.IsZero() {
+		g.unknown = time.Now()
 	}
 	if err != nil {
+		if !g.unknown.IsZero() && time.Since(g.unknown) < unknownWait {
+			return true, nil // the next poll tells
+		}
 		if ctx.Err() != nil {
 			return false, nil
 		}
@@ -277,15 +297,21 @@ func (g *Gateway) poll(ctx context.Context, m Modem) (busy bool, err error) {
 		default:
 			// The call is the one with its number in the modem's list.
 			// The number of a call that was dialed is that of the first
-			// outgoing call that is listed after it.
+			// outgoing call that is listed after it. A number is given
+			// again once its call has ended.
 			var mine *modem.Call
 			for i := range calls {
-				if calls[i].Index == c.index || c.index == 0 && calls[i].Outgoing {
-					mine = &calls[i]
+				mc := &calls[i]
+				if mc.Outgoing == (c.info.Direction == "outbound") && (mc.Index == c.index || c.index == 0) &&
+					!(c.active && mc.State == modem.Incoming) {
+					mine = mc
 					break
 				}
 			}
 			if mine == nil {
+				if time.Since(c.dialed) < callPoll && c.index == 0 {
+					break // the modem may not list it yet; the next poll tells
+				}
 				c.goneOnce.Do(func() {
 					close(c.gone)
 					c.cancel()
@@ -293,6 +319,7 @@ func (g *Gateway) poll(ctx context.Context, m Modem) (busy bool, err error) {
 				break
 			}
 			c.index = mine.Index
+			c.active = c.active || mine.State == modem.Active
 			c.setState(mine.State)
 		}
 		return true, nil
@@ -302,6 +329,21 @@ func (g *Gateway) poll(ctx context.Context, m Modem) (busy bool, err error) {
 			c := g.begin("inbound", g.plan.International(mc.Number), g.cfg.Number)
 			c.atModem, c.index = true, mc.Index
 			go g.fromModem(c, m)
+			return true, nil
+		}
+	}
+	for _, mc := range calls {
+		if mc.State != modem.Waiting {
+			// Nobody here is in the call: it was up when the port failed or
+			// the service was killed, or it did not end when it was hung up.
+			// The line is taken until it has ended.
+			g.log.Warn("hanging up a call that was left at the modem")
+			c := g.begin("inbound", "", "")
+			if mc.Outgoing {
+				c.info.Direction = "outbound"
+			}
+			c.atModem, c.index = true, mc.Index
+			go g.finish(c, m)
 			return true, nil
 		}
 	}
@@ -352,21 +394,25 @@ func (g *Gateway) fail(c *call, log *slog.Logger, err error) {
 func (g *Gateway) finish(c *call, m Modem) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if err := m.Hangup(ctx); err != nil {
-		g.log.Warn("hangup at the modem failed", "error", err.Error())
-	}
-	// A new call must not be taken for this one, so the line stays busy
-	// until the modem has dropped it.
-	for {
-		select {
-		case <-c.gone:
-		case <-ctx.Done():
-		case <-time.After(callPoll):
-			if calls, err := m.Calls(ctx); err == nil && len(calls) > 0 {
-				continue
-			}
+	if !g.over(ctx, c, m) {
+		if err := m.Hangup(ctx); err != nil {
+			g.log.Warn("hangup at the modem failed", "error", err.Error())
 		}
-		break
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		// A new call must not be taken for this one, so the line stays busy
+		// until the modem has dropped it.
+		for {
+			select {
+			case <-c.gone:
+			case <-ctx.Done():
+			case <-time.After(callPoll):
+				if calls, err := m.Calls(ctx); err == nil && len(calls) > 0 || errors.Is(err, modem.ErrCallsUnknown) {
+					continue
+				}
+			}
+			break
+		}
 	}
 	c.cancel()
 	g.mu.Lock()
@@ -377,6 +423,20 @@ func (g *Gateway) finish(c *call, m Modem) {
 	default:
 	}
 	close(c.done)
+}
+
+// over reports whether nothing of the call is left to hang up. Hanging up
+// ends every call at the modem, also that of the next caller.
+func (g *Gateway) over(ctx context.Context, c *call, m Modem) bool {
+	g.mu.Lock()
+	atModem := c.atModem
+	g.mu.Unlock()
+	if atModem && !isClosed(c.gone) {
+		return false
+	}
+	// A call whose dialing failed may be there all the same.
+	calls, err := m.Calls(ctx)
+	return err == nil && !slices.ContainsFunc(calls, func(mc modem.Call) bool { return mc.Outgoing })
 }
 
 // fromModem offers a call that came in at the modem to the trunk and
@@ -506,11 +566,33 @@ func (g *Gateway) release(m Modem) released {
 // gives it up.
 func (g *Gateway) dial(c *call, m Modem, log *slog.Logger, onRinging func(), canceled <-chan struct{}) error {
 	log.Info("dialing")
-	if err := m.Dial(c.ctx, c.info.To); err != nil {
+	// The modem may be busy for long: a call that is given up meanwhile is
+	// not dialed any more.
+	ctx, cancel := context.WithCancel(c.ctx)
+	defer cancel()
+	go func() {
+		select {
+		case <-canceled:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	// A call that is still there would be taken for the one that is dialed.
+	calls, err := m.Calls(ctx)
+	if err == nil && len(calls) > 0 {
+		err = errors.New("the modem has another call")
+	}
+	if err == nil {
+		err = m.Dial(ctx, c.info.To)
+	}
+	if err != nil {
+		if isClosed(canceled) {
+			return errCanceled
+		}
 		return err
 	}
 	g.mu.Lock()
-	c.atModem = true
+	c.atModem, c.dialed = true, time.Now()
 	g.mu.Unlock()
 	for ringing := false; ; {
 		select {

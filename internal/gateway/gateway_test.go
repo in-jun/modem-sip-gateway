@@ -171,6 +171,17 @@ func (f *fakeModem) expect(t *testing.T, want string) {
 	}
 }
 
+// untouched fails the test if the modem was given a command: hanging up a
+// call that is over would end the next one.
+func (f *fakeModem) untouched(t *testing.T) {
+	t.Helper()
+	select {
+	case got := <-f.commands:
+		t.Fatalf("modem command %q", got)
+	default:
+	}
+}
+
 // fakeAudio produces a constant level every 20 ms and records the level it
 // is given.
 type fakeAudio struct {
@@ -465,8 +476,8 @@ func testCallFromModem(t *testing.T, secure bool) {
 	// The far end of the modem's call hangs up: the trunk gets a BYE.
 	r.modem.set()
 	within(t, call.Done(), "BYE")
-	r.modem.expect(t, "hangup")
 	eventually(t, "the line to be free", func() bool { return r.gw.current() == nil })
+	r.modem.untouched(t)
 	// The log tells how many keys went each way, not which.
 	eventually(t, "the keys to be counted", func() bool { return r.log.has("keys_sent=1 keys_received=1") })
 }
@@ -527,8 +538,8 @@ func TestCallerGivesUpWhileTrunkRings(t *testing.T) {
 	time.Sleep(50 * time.Millisecond)
 	r.modem.set()
 	within(t, in.Canceled(), "CANCEL")
-	r.modem.expect(t, "hangup")
 	eventually(t, "the line to be free", func() bool { return r.gw.current() == nil })
+	r.modem.untouched(t)
 }
 
 func TestTrunkRequiresWhatItDoesNotGet(t *testing.T) {
@@ -613,7 +624,6 @@ func TestCallToModemFailures(t *testing.T) {
 	if s := statusOf(t, errs); s != 480 {
 		t.Fatalf("status = %d", s)
 	}
-	r.modem.expect(t, "hangup")
 	cancel()
 	med.close()
 	eventually(t, "the line to be free", func() bool { return r.gw.current() == nil })
@@ -634,7 +644,6 @@ func TestCallToModemFailures(t *testing.T) {
 		if reason := fmt.Sprintf("Q.850;cause=%d", cause); cause != 0 && se.Cause != reason || cause == 0 && se.Cause != "" {
 			t.Fatalf("cause %d: Reason %q", cause, se.Cause)
 		}
-		r.modem.expect(t, "hangup")
 		cancel()
 		med.close()
 		eventually(t, "the line to be free", func() bool { return r.gw.current() == nil })
@@ -649,7 +658,6 @@ func TestCallToModemFailures(t *testing.T) {
 	if s := statusOf(t, errs); s != 480 {
 		t.Fatalf("status = %d", s)
 	}
-	r.modem.expect(t, "hangup")
 	cancel()
 	med.close()
 	eventually(t, "the line to be free", func() bool { return r.gw.current() == nil })
