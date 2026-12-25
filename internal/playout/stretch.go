@@ -33,7 +33,7 @@ func period(in []int16) (lag int, ok bool) {
 		for i := middle; i < middle+matchLen; i++ {
 			corr += float64(in[i]) * float64(in[i-l])
 		}
-		if corr > best {
+		if corr > best || corr == 0 && best == 0 { // in silence the longest will do
 			best, lag = corr, l
 		}
 	}

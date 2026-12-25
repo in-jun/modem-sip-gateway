@@ -28,6 +28,8 @@ const (
 	// at most.
 	restart = 5 * rate
 	held    = 100
+	// quiet is after how many concealed samples nothing is heard any more.
+	quiet = 6 * Tick
 )
 
 // Stats counts what a Buffer did.
@@ -128,8 +130,14 @@ func (b *Buffer) tick(out []int16, at time.Time) {
 	if len(b.ready) < Tick {
 		// The packet that is due has not come. If one after it has, and
 		// as much as lies between has been concealed, the one that is due
-		// is lost and the audio goes on after it.
-		if after, ok := b.following(); ok && after-b.next <= int64(b.concealed) {
+		// is lost and the audio goes on after it. So it does after a second
+		// if there is far to go or no more packets can wait: the sender's
+		// clock went ahead, and packets that wait until it is caught up with
+		// are dropped for later ones. And in a pause nothing is gained by
+		// letting the audio after it wait longer than any other.
+		if after, ok := b.following(); ok && (after-b.next <= int64(b.concealed) ||
+			b.concealed >= quiet && b.late.soonest().behind(after-plc.Delay, at) >= b.late.wait ||
+			b.concealed >= rate && (len(b.packets) == held || after-b.next-int64(b.concealed) > rate/2)) {
 			b.next, b.ready = after, b.ready[:0]
 			b.take()
 		}
