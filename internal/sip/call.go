@@ -224,6 +224,10 @@ func (ua *UA) Invite(ctx context.Context, from, to string, offer []byte, onProgr
 	mu.Unlock()
 	var d *Call
 	if tx != nil {
+		if err != nil {
+			// Nobody waits any more: the transaction ends (section 9.1).
+			tx.take(tx.req.Response(408, "Request Timeout", ""), false)
+		}
 		d = tx.answered()
 	}
 	if d == nil {
@@ -372,17 +376,14 @@ func (in *Incoming) Answer(answer []byte) (*Call, error) {
 	return d, err
 }
 
-// awaitACK retransmits the 2xx over an unreliable transport until the ACK
-// arrives, and ends the call if it never does (RFC 3261 section 13.3.1.4).
+// awaitACK retransmits the 2xx, over any transport, until the ACK arrives,
+// and ends the call if it never does (RFC 3261 section 13.3.1.4).
 func (d *Call) awaitACK(tx *serverTx, raw []byte) {
 	defer d.ua.wg.Done()
 	interval := timerT1
 	deadline := time.After(timerTimeout)
 	for {
-		var retransmit <-chan time.Time
-		if !tx.c.reliable() {
-			retransmit = time.After(interval)
-		}
+		retransmit := time.After(interval)
 		select {
 		case <-d.acked:
 			return

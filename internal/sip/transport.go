@@ -57,6 +57,9 @@ func (c *conn) write(b []byte) error {
 	defer c.wmu.Unlock()
 	c.stream.SetWriteDeadline(time.Now().Add(dialTimeout))
 	_, err := c.stream.Write(b)
+	if err != nil {
+		c.stream.Close() // a part may have gone: nothing can follow it
+	}
 	return err
 }
 
@@ -83,7 +86,9 @@ func (c *conn) remoteIP() net.IP {
 func (c *conn) localAddr() (host string, port int) {
 	if c.stream != nil {
 		a := c.stream.LocalAddr().(*net.TCPAddr)
-		if !c.outbound && c.ua.listenPort != 0 {
+		// The connection may be gone when the peer has something to send. A
+		// registered side is reached over the one it registered on.
+		if c.ua.listenPort != 0 && (!c.outbound || !c.ua.cfg.Register) {
 			return hostString(a.IP), c.ua.listenPort
 		}
 		return hostString(a.IP), a.Port
@@ -307,8 +312,17 @@ func (ua *UA) accept(l net.Listener) {
 	defer ua.wg.Done()
 	for {
 		stream, err := l.Accept()
-		if err != nil {
+		if errors.Is(err, net.ErrClosed) {
 			return
+		}
+		if err != nil {
+			ua.log.Warn("accepting a connection failed", "error", err.Error())
+			select {
+			case <-ua.closed:
+				return
+			case <-time.After(time.Second):
+			}
+			continue
 		}
 		c := &conn{ua: ua, stream: stream, done: make(chan struct{})}
 		c.heard.Store(time.Now().UnixNano())

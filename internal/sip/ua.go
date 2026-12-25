@@ -431,6 +431,10 @@ func (tx *clientTx) run() {
 	if tx.c.reliable() {
 		retransmit.Stop()
 	}
+	var lost <-chan struct{} // the connection a ringing INVITE went over ended
+	if tx.req.Method == INVITE {
+		lost = tx.c.done
+	}
 	timeout := time.NewTimer(timerTimeout)
 	defer timeout.Stop()
 	for {
@@ -461,12 +465,20 @@ func (tx *clientTx) run() {
 				}
 				retransmit.Reset(interval)
 			}
+		case <-lost:
+			lost = nil
+			tx.take(tx.req.Response(503, "Service Unavailable", ""), false)
 		case <-timeout.C:
 			tx.mu.Lock()
 			waiting := tx.provisional && tx.req.Method == INVITE
 			tx.mu.Unlock()
 			if waiting {
 				continue // an INVITE that is ringing has no time limit here
+			}
+			if c := tx.c; tx.req.Method == INVITE && c.outbound && time.Since(time.Unix(0, c.heard.Load())) >= timerTimeout {
+				// Nothing else came either: the next request, of the next
+				// caller maybe, goes over a new connection.
+				tx.ua.drop(c, errors.New("sip: no answer to INVITE"))
 			}
 			// Nothing came: there is no response to acknowledge (section
 			// 17.1.1.2).
@@ -577,7 +589,14 @@ func (tx *clientTx) sendCancel() {
 	ctx, done := context.WithTimeout(context.Background(), timerTimeout)
 	go func() {
 		defer done()
-		if cancelTx, err := tx.ua.send(ctx, cancel, via.Param("branch")); err == nil {
+		send := tx.ua.send
+		if !tx.c.reliable() {
+			// To the server that has the INVITE (RFC 3263 section 4).
+			send = func(_ context.Context, m *Message, branch string) (*clientTx, error) {
+				return tx.ua.sendOver(tx.c, m, branch)
+			}
+		}
+		if cancelTx, err := send(ctx, cancel, via.Param("branch")); err == nil {
 			cancelTx.wait(ctx, nil)
 		}
 	}()
@@ -819,9 +838,22 @@ func (ua *UA) authenticate(tx *serverTx) bool {
 		for _, ch := range ua.auth.Challenges(stale) {
 			r.Add("WWW-Authenticate", ch)
 		}
-		tx.respond(r)
+		tx.dismiss(r)
 	}
 	return ok
+}
+
+// dismiss answers a request of who may be anyone: once, and nothing of the
+// request is kept (RFC 3261 section 26.3.2.4).
+func (tx *serverTx) dismiss(r *Message) {
+	ua := tx.ua
+	ua.mu.Lock()
+	delete(ua.servers, tx.key)
+	ua.mu.Unlock()
+	if ua.cfg.UserAgent != "" {
+		r.Set("Server", ua.cfg.UserAgent)
+	}
+	tx.c.write(r.Marshal())
 }
 
 func (ua *UA) handle(tx *serverTx) {
@@ -842,7 +874,13 @@ func (ua *UA) handle(tx *serverTx) {
 	}
 	if to, err := ParseAddr(m.Get("To")); err == nil && to.Param("tag") != "" {
 		if d := ua.dialogFor(m, false); d == nil {
-			tx.reply(481, "Call/Transaction Does Not Exist")
+			// BYE ends a call that is not answered yet too (section 15).
+			if in := ua.ringing(m, to.Param("tag")); in != nil && m.Method == BYE {
+				tx.reply(200, "OK")
+				in.cancel()
+				return
+			}
+			tx.dismiss(m.Response(481, "Call/Transaction Does Not Exist", ""))
 		} else if !ua.unsupported(tx) {
 			d.handle(tx)
 		}
@@ -874,6 +912,23 @@ func (ua *UA) handle(tx *serverTx) {
 	default:
 		ua.notAllowed(tx)
 	}
+}
+
+// ringing returns the call that is not answered yet of a request within its
+// early dialog, or nil.
+func (ua *UA) ringing(m *Message, tag string) *Incoming {
+	from, err := ParseAddr(m.Get("From"))
+	if err != nil {
+		return nil
+	}
+	ua.mu.Lock()
+	defer ua.mu.Unlock()
+	for _, in := range ua.incoming {
+		if in.toTag == tag && in.Request.Get("Call-ID") == m.Get("Call-ID") && in.From.Param("tag") == from.Param("tag") {
+			return in
+		}
+	}
+	return nil
 }
 
 // unsupported refuses a request that requires an extension, and reports

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -105,6 +106,124 @@ func request(method, branch, from, to, callID string, seq int) *Message {
 	return m
 }
 
+// A connection over which nothing comes any more is given up with the first
+// INVITE that is not answered, so that the next caller gets through.
+func TestUnansweredInviteDropsTheConnection(t *testing.T) {
+	set(t, &timerTimeout, 300*time.Millisecond)
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	invited := make(chan int, 16) // over which connection
+	go func() {
+		for n := 1; ; n++ {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer c.Close()
+				r := bufio.NewReader(c)
+				for {
+					m, err := Read(r, nil)
+					if err != nil {
+						return
+					}
+					switch {
+					case m.Method == INVITE:
+						invited <- n
+					case m.Method == OPTIONS && n == 1:
+						c.Write(m.Response(200, "OK", "s").Marshal())
+					}
+				}
+			}()
+		}
+	}()
+	s := newSide(t, Config{Transport: "tcp", Server: l.Addr().String(), Username: "a"})
+	for !s.ua.Reachable() {
+		time.Sleep(5 * time.Millisecond)
+	}
+	for want := 1; want <= 2; want++ {
+		if _, err := s.ua.Invite(context.Background(), "1", "2", []byte("o"), nil); err == nil {
+			t.Fatal("answered")
+		}
+		if got := <-invited; got != want {
+			t.Fatalf("INVITE %d went over connection %d", want, got)
+		}
+	}
+}
+
+// A side that listens names the port it listens on, also in what it sends
+// over a connection of its own, which may be gone when the peer hangs up. One
+// that registers is reached over that connection.
+func TestContactNamesTheListener(t *testing.T) {
+	for _, register := range []bool{false, true} {
+		s := newStreamServer(t)
+		b := newSide(t, Config{Transport: "tcp", Server: s.addr, Listen: "127.0.0.1:0", Username: "b", Register: register})
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		go b.ua.Invite(ctx, "1", "2", []byte("v=0\r\n"), nil)
+		var contact Addr
+		for contact.URI.Host == "" {
+			select {
+			case m := <-s.got:
+				if m.Method == INVITE {
+					var err error
+					if contact, err = ParseAddr(m.Get("Contact")); err != nil {
+						t.Fatal(err)
+					}
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("no INVITE")
+			}
+		}
+		if listens := contact.URI.Port == b.ua.listenPort; listens == register {
+			t.Errorf("registering %v: the contact is port %d, the listener's %d", register, contact.URI.Port, b.ua.listenPort)
+		}
+	}
+}
+
+// The CANCEL, the ACK and the BYE of a call go to the server that took the
+// INVITE, not to whichever a new lookup names first (RFC 3263 section 4).
+func TestRequestsOfACallStayAtOneServer(t *testing.T) {
+	one, two := newRawPeer(t), newRawPeer(t)
+	real := lookupSRV
+	defer func() { lookupSRV = real }()
+	var n atomic.Int32
+	// Records of one priority come in a random order: here each in turn.
+	lookupSRV = func(context.Context, string, string, string) (string, []*net.SRV, error) {
+		a, b := &net.SRV{Target: "localhost.", Port: uint16(one.port())}, &net.SRV{Target: "localhost.", Port: uint16(two.port())}
+		if n.Add(1)%2 == 0 {
+			a, b = b, a
+		}
+		return "", []*net.SRV{a, b}, nil
+	}
+	ua, err := New(Config{Transport: "udp", Server: "trunk.test", Username: "a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ua.listen(); err != nil { // no pings: they take lookups too
+		t.Fatal(err)
+	}
+	defer ua.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { defer close(done); ua.Invite(ctx, "1", "2", []byte("o"), nil) }()
+	invite, from := one.next(2 * time.Second)
+	if invite == nil {
+		t.Fatal("no INVITE")
+	}
+	one.conn.WriteToUDP(invite.Response(180, "Ringing", "x").Marshal(), from)
+	time.Sleep(50 * time.Millisecond)
+	cancel()
+	if m, _ := two.next(700 * time.Millisecond); m != nil {
+		t.Errorf("the %s went to the server that knows nothing of the INVITE", m.Method)
+	}
+	one.conn.WriteToUDP(invite.Response(487, "Request Terminated", "x").Marshal(), from)
+	<-done
+}
+
 // A call whose To header has a tel URI is a call like another (RFC 3261
 // section 8.2.2.1): the answer has a tag and its ACK is taken.
 func TestCallToTelURI(t *testing.T) {
@@ -158,6 +277,49 @@ func TestCancelWithViasInOneField(t *testing.T) {
 	case <-in.Canceled():
 	case <-time.After(500 * time.Millisecond):
 		t.Error("the call goes on after its CANCEL")
+	}
+}
+
+// A request from a stranger gets one 401 and leaves nothing behind (RFC
+// 3261 section 26.3.2.4).
+func TestOneChallenge(t *testing.T) {
+	b := newSide(t, Config{Transport: "udp", Server: "127.0.0.9:5060", Listen: "127.0.0.1:0", Username: "b", Password: "secret"})
+	p := newRawPeer(t)
+	to := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: b.ua.LocalPort()}
+	send := func(i int) {
+		inv := request(INVITE, fmt.Sprintf("z9hG4bKs%d", i), "<sip:1@test>;tag=p", "<sip:2@test>", "s", 1)
+		inv.Headers[0].Value = fmt.Sprintf("SIP/2.0/UDP 127.0.0.1:%d;branch=z9hG4bKs%d", p.port(), i)
+		inv.Body = make([]byte, 32<<10)
+		p.conn.WriteToUDP(inv.Marshal(), to)
+	}
+	send(0)
+	n := 0
+	for {
+		if m, _ := p.next(3 * time.Second); m == nil {
+			break
+		}
+		n++
+	}
+	if n != 1 {
+		t.Errorf("one INVITE of a stranger got %d responses within 6 s", n)
+	}
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	routines := runtime.NumGoroutine()
+	for i := range 1000 {
+		send(i + 1)
+		time.Sleep(200 * time.Microsecond)
+	}
+	time.Sleep(200 * time.Millisecond)
+	runtime.GC()
+	runtime.ReadMemStats(&after)
+	b.ua.mu.Lock()
+	kept := len(b.ua.servers)
+	b.ua.mu.Unlock()
+	if kept > 10 {
+		t.Errorf("1000 requests of a stranger: %d transactions, %d goroutines and %d MB are kept for 32 s",
+			kept, runtime.NumGoroutine()-routines, (int64(after.HeapAlloc)-int64(before.HeapAlloc))>>20)
 	}
 }
 
@@ -375,6 +537,83 @@ func TestLifetimeOfRewrittenContact(t *testing.T) {
 	}
 }
 
+// The 2xx is sent again until its ACK over every transport (RFC 3261
+// section 13.3.1.4).
+func TestAnswerIsRepeatedOverStream(t *testing.T) {
+	p := newStreamServer(t)
+	s := newSide(t, Config{Transport: "tcp", Server: p.addr, Username: "a"})
+	p.send(request(INVITE, "z9hG4bKrep", "<sip:1@test>;tag=p", "<sip:2@test>", "rep", 1))
+	call, err := recv(t, s.invites, "INVITE").Answer([]byte("answer"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer call.end("test")
+	p.status(200, 2*time.Second)
+	if p.status(200, 3*timerT1) == nil {
+		t.Fatal("the 200 came once, and no ACK was sent")
+	}
+}
+
+// A cancelled INVITE that never gets its final response leaves nothing
+// after 64*T1 (RFC 3261 section 9.1).
+func TestCancelledInviteIsForgotten(t *testing.T) {
+	set(t, &timerTimeout, 200*time.Millisecond)
+	set(t, &pingInterval, time.Hour)
+	p := newRawPeer(t)
+	s := newSide(t, Config{Transport: "udp", Server: fmt.Sprintf("127.0.0.1:%d", p.port()), Username: "a"})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { defer close(done); s.ua.Invite(ctx, "1", "2", []byte("o"), nil) }()
+	inv, from := p.next(2 * time.Second)
+	p.conn.WriteToUDP(inv.Response(180, "Ringing", "x").Marshal(), from)
+	time.Sleep(50 * time.Millisecond)
+	cancel()
+	<-done
+	time.Sleep(5 * timerTimeout)
+	s.ua.mu.Lock()
+	var left []string
+	for k := range s.ua.clients {
+		left = append(left, k)
+	}
+	s.ua.mu.Unlock()
+	if len(left) > 0 {
+		t.Errorf("transactions left for good: %v", left)
+	}
+	ok := inv.Response(200, "OK", "late")
+	ok.Add("Contact", "<sip:2@127.0.0.1>")
+	p.conn.WriteToUDP(ok.Marshal(), from)
+	time.Sleep(200 * time.Millisecond)
+	s.ua.mu.Lock()
+	defer s.ua.mu.Unlock()
+	if len(s.ua.dialogs) > 0 {
+		t.Error("a late 200 made a call that nobody has")
+	}
+}
+
+// The connection that a ringing INVITE went over ends: no response can come
+// any more, and the call fails (RFC 3261 sections 17.1.4 and 18.4).
+func TestConnectionLostWhileRinging(t *testing.T) {
+	set(t, &timerTimeout, time.Second)
+	p := newStreamServer(t)
+	s := newSide(t, Config{Transport: "tcp", Server: p.addr, Username: "a"})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { _, err := s.ua.Invite(ctx, "1", "2", []byte("o"), nil); done <- err }()
+	inv := recv(t, p.got, "INVITE")
+	p.send(inv.Response(180, "Ringing", "x"))
+	time.Sleep(50 * time.Millisecond)
+	p.mu.Lock()
+	p.conn.Close()
+	p.mu.Unlock()
+	select {
+	case <-done:
+	case <-time.After(4 * timerTimeout):
+		t.Error("the INVITE still waits after four times the transaction timeout")
+	}
+	cancel()
+}
+
 // The head of a message over a stream has a size limit too.
 func TestEndlessFoldedHeader(t *testing.T) {
 	pr, pw := io.Pipe()
@@ -392,5 +631,60 @@ func TestEndlessFoldedHeader(t *testing.T) {
 	_, err := Read(bufio.NewReaderSize(pr, maxLineLen), nil)
 	if err == nil || strings.Contains(err.Error(), "8 MB") {
 		t.Fatal(err)
+	}
+}
+
+type flakyListener struct {
+	net.Listener
+	failed atomic.Bool
+}
+
+func (l *flakyListener) Accept() (net.Conn, error) {
+	if l.failed.CompareAndSwap(false, true) {
+		return nil, &net.OpError{Op: "accept", Net: "tcp", Err: errors.New("too many open files")}
+	}
+	return l.Listener.Accept()
+}
+
+// One failed accept does not end the listener for good.
+func TestAcceptGoesOn(t *testing.T) {
+	ua, err := New(Config{Transport: "tcp", Server: "127.0.0.9:5060", Username: "a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ua.listener = l
+	defer ua.Close()
+	ua.wg.Add(1)
+	done := make(chan struct{})
+	go func() { ua.accept(&flakyListener{Listener: l}); close(done) }()
+	select {
+	case <-done:
+		t.Fatal("the listener is not read any more, and nothing was logged")
+	case <-time.After(500 * time.Millisecond):
+	}
+}
+
+type stuckConn struct {
+	net.Conn
+	closed atomic.Bool
+}
+
+func (c *stuckConn) Write(b []byte) (int, error)      { return len(b) / 2, context.DeadlineExceeded }
+func (c *stuckConn) SetWriteDeadline(time.Time) error { return nil }
+func (c *stuckConn) Close() error                     { c.closed.Store(true); return nil }
+
+// A response of which a part was written ends the connection: whatever
+// follows would be read as the rest of it.
+func TestPartOfAResponse(t *testing.T) {
+	ua, _ := New(Config{Transport: "tcp", Server: "127.0.0.9:5060", Username: "a"})
+	stuck := &stuckConn{}
+	tx := &serverTx{ua: ua, req: request(OPTIONS, "z9hG4bKpart", "<sip:1@test>;tag=p", "<sip:2@test>", "part", 1), c: &conn{ua: ua, stream: stuck, done: make(chan struct{})}}
+	tx.reply(200, "OK")
+	if !stuck.closed.Load() {
+		t.Fatal("the connection stays open after half a response")
 	}
 }
