@@ -136,6 +136,7 @@ type Server struct {
 	replies  map[string]reply // by idempotency key
 	keys     []string         // of the finished ones, oldest first
 	state    string           // the file they are kept in; none if empty
+	saving   sync.Mutex       // held while they are written there, and taken before mu
 }
 
 // New returns a server for the line with the given number. Requests must
@@ -181,19 +182,29 @@ func (s *Server) load() error {
 }
 
 // save writes the kept replies: to a new file that then takes the place of
-// the old one, so that the file is whole whenever it is read. The caller
-// holds s.mu.
+// the old one, so that the file is whole whenever it is read. The disk may
+// be slow, and calls do not wait for it.
 func (s *Server) save() error {
+	s.saving.Lock()
+	defer s.saving.Unlock()
+	s.mu.Lock()
 	all := make([]keptReply, 0, len(s.keys))
 	for _, key := range s.keys {
 		r := s.replies[key]
 		all = append(all, keptReply{Key: key, Status: r.status, Sum: r.sum[:], Body: r.body})
 	}
+	s.mu.Unlock()
 	data, err := json.Marshal(all)
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(s.state+".new", data, 0o600); err != nil {
+	f, err := os.OpenFile(s.state+".new", os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(data)
+	// On the disk before the name is: a power cut leaves the old or the new.
+	if err = errors.Join(err, f.Sync(), f.Close()); err != nil {
 		return err
 	}
 	return os.Rename(s.state+".new", s.state)
@@ -314,9 +325,9 @@ func (s *Server) once(h http.HandlerFunc) http.HandlerFunc {
 		handled := false
 		defer func() {
 			s.mu.Lock()
-			defer s.mu.Unlock()
-			if !handled || rec.status >= 500 {
+			if !handled || rec.status >= 400 {
 				delete(s.replies, key) // nothing was done; the request may be tried again
+				s.mu.Unlock()
 				return
 			}
 			s.replies[key] = rec.reply
@@ -325,6 +336,7 @@ func (s *Server) once(h http.HandlerFunc) http.HandlerFunc {
 				delete(s.replies, s.keys[0])
 				s.keys = s.keys[1:]
 			}
+			s.mu.Unlock()
 			if s.state != "" {
 				if err := s.save(); err != nil {
 					s.log.Warn("the reply is not kept beyond a restart", "error", err.Error())
@@ -386,6 +398,17 @@ func list[T any](s *Server, w http.ResponseWriter, r *http.Request, items *[]*T,
 		return
 	}
 	write(w, http.StatusOK, map[string]any{"data": out, "has_more": more})
+}
+
+// find returns a copy of the item that is it, so that a client that reads
+// its answer slowly holds nothing up.
+func find[T any](s *Server, items *[]*T, is func(*T) bool) (item T, ok bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if i := slices.IndexFunc(*items, is); i >= 0 {
+		return *(*items)[i], true
+	}
+	return item, false
 }
 
 func keep[T any](items *[]*T, it *T) {
@@ -617,13 +640,9 @@ func (s *Server) listMessages(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) getMessage(w http.ResponseWriter, r *http.Request) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for _, m := range s.messages {
-		if m.ID == r.PathValue("id") {
-			data(w, http.StatusOK, *m)
-			return
-		}
+	if m, ok := find(s, &s.messages, func(m *Message) bool { return m.ID == r.PathValue("id") }); ok {
+		data(w, http.StatusOK, m)
+		return
 	}
 	fail(w, http.StatusNotFound, "not_found", "no such message")
 }
@@ -720,13 +739,9 @@ func (s *Server) listCalls(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) getCall(w http.ResponseWriter, r *http.Request) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for _, c := range s.calls {
-		if c.ID == r.PathValue("id") {
-			data(w, http.StatusOK, *c)
-			return
-		}
+	if c, ok := find(s, &s.calls, func(c *Call) bool { return c.ID == r.PathValue("id") }); ok {
+		data(w, http.StatusOK, c)
+		return
 	}
 	fail(w, http.StatusNotFound, "not_found", "no such call")
 }

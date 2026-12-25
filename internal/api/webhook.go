@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -35,7 +36,9 @@ const (
 )
 
 // retries is how long to wait before each further attempt to post an event.
-var retries = []time.Duration{5 * time.Second, 30 * time.Second, 5 * time.Minute}
+// The events behind it wait as well, so the steps stay short: a receiver that
+// was away for a while hears of everything soon after it is back.
+var retries = append([]time.Duration{5 * time.Second}, slices.Repeat([]time.Duration{30 * time.Second}, 10)...)
 
 // webhook posts events to one URL, signed as the Standard Webhooks
 // specification describes: the headers webhook-id, webhook-timestamp and
@@ -51,8 +54,18 @@ type webhook struct {
 	wg     sync.WaitGroup
 }
 
+// poster follows only the redirects that have the request made again as it
+// is (307 and 308). After the others comes a GET that carries nothing, whose
+// success would tell nothing.
+var poster = &http.Client{Timeout: postTimeout, CheckRedirect: func(next *http.Request, via []*http.Request) error {
+	if next.Method != http.MethodPost || len(via) > maxRedirects {
+		return http.ErrUseLastResponse
+	}
+	return nil
+}}
+
 func newWebhook(url string, secret []byte, log *slog.Logger) *webhook {
-	h := &webhook{url: url, secret: secret, client: &http.Client{Timeout: postTimeout}, log: log,
+	h := &webhook{url: url, secret: secret, client: poster, log: log,
 		queue: make(chan event, queued), stop: make(chan struct{})}
 	h.wg.Add(1)
 	go h.run()
@@ -78,21 +91,33 @@ func (h *webhook) run() {
 	for {
 		select {
 		case <-h.stop:
-			// What waits is tried once more, within one request's time.
-			ctx, cancel := context.WithTimeout(context.Background(), postTimeout)
-			defer cancel()
-			for {
-				select {
-				case e := <-h.queue:
-					if err := h.post(ctx, e); err != nil {
-						h.log.Warn("event not delivered", "event", e.Type, "error", err.Error())
-					}
-				default:
-					return
-				}
-			}
+			h.last(nil)
+			return
 		case e := <-h.queue:
 			h.deliver(e)
+		}
+	}
+}
+
+// last tries what waits once more, first if it is not nil and then the
+// queue, within one request's time.
+func (h *webhook) last(first *event) {
+	ctx, cancel := context.WithTimeout(context.Background(), postTimeout)
+	defer cancel()
+	try := func(e event) {
+		if err := h.post(ctx, e); err != nil {
+			h.log.Warn("event not delivered", "event", e.Type, "error", err.Error())
+		}
+	}
+	if first != nil {
+		try(*first)
+	}
+	for {
+		select {
+		case e := <-h.queue:
+			try(e)
+		default:
+			return
 		}
 	}
 }
@@ -111,6 +136,7 @@ func (h *webhook) deliver(e event) {
 		}
 		select {
 		case <-h.stop:
+			h.last(&e)
 			return
 		case <-time.After(retries[attempt]):
 		}
