@@ -6,6 +6,7 @@ package sdp
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -236,7 +237,7 @@ func (m *Media) attribute(val string) {
 		m.Ptime, _ = strconv.Atoi(strings.TrimSpace(rest))
 	case "crypto":
 		f := strings.Fields(rest)
-		if len(f) >= 3 {
+		if len(f) >= 3 && !slices.ContainsFunc(f[3:], demanded) {
 			tag, _ := strconv.Atoi(f[0])
 			// Of several keys separated by ";" the first is used.
 			key, _, _ := strings.Cut(f[2], ";")
@@ -247,6 +248,14 @@ func (m *Media) attribute(val string) {
 	case "sendrecv", "sendonly", "recvonly", "inactive":
 		m.Direction = name
 	}
+}
+
+// demanded reports whether a session parameter of a crypto attribute has to
+// be supported for the attribute to be taken (RFC 4568 section 6.3): one is
+// that does not start with "-", but for WSH, which only tells of the
+// sender's own replay window.
+func demanded(param string) bool {
+	return !strings.HasPrefix(param, "-") && !strings.HasPrefix(param, "WSH=")
 }
 
 // Audio returns the first audio stream, or nil.
