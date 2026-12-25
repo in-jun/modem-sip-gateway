@@ -355,12 +355,8 @@ func txKey(branch, method string) string {
 	return branch + "|" + method
 }
 
-// send starts a client transaction for req. A Via header is added; branch is
-// generated unless given.
+// send starts a client transaction for req with the server.
 func (ua *UA) send(ctx context.Context, req *Message, branch string) (*clientTx, error) {
-	if branch == "" {
-		branch = "z9hG4bK" + randomHex(12)
-	}
 	c, err := ua.flow(ctx)
 	if err != nil {
 		return nil, err
@@ -378,8 +374,12 @@ func (ua *UA) send(ctx context.Context, req *Message, branch string) (*clientTx,
 	return tx, err
 }
 
-// sendOver starts a client transaction for req on a connection.
+// sendOver starts a client transaction for req on a connection. A Via header
+// is added; branch is generated unless given.
 func (ua *UA) sendOver(c *conn, req *Message, branch string) (*clientTx, error) {
+	if branch == "" {
+		branch = "z9hG4bK" + randomHex(12)
+	}
 	host, port := c.localAddr()
 	out := &Message{Method: req.Method, URI: req.URI, Body: req.Body}
 	via := fmt.Sprintf("%s/%s %s:%d;branch=%s;rport", version, ua.transportName(), host, port, branch)
@@ -622,11 +622,17 @@ func (tx *clientTx) wait(ctx context.Context, onProvisional func(*Message)) (*Me
 	}
 }
 
-// roundTrip sends req and returns the final response, answering one digest
-// challenge. nextSeq gives the CSeq number for the repeated request.
+// roundTrip sends req to the server and returns the final response, answering
+// one digest challenge. nextSeq gives the CSeq number for the repeated
+// request.
 func (ua *UA) roundTrip(ctx context.Context, req *Message, nextSeq func() uint32, onTx func(*clientTx), onProvisional func(*Message)) (*Message, error) {
+	return ua.exchange(ctx, ua.send, req, nextSeq, onTx, onProvisional)
+}
+
+// exchange is roundTrip with what sends the request.
+func (ua *UA) exchange(ctx context.Context, send func(context.Context, *Message, string) (*clientTx, error), req *Message, nextSeq func() uint32, onTx func(*clientTx), onProvisional func(*Message)) (*Message, error) {
 	for attempt := 0; ; attempt++ {
-		tx, err := ua.send(ctx, req, "")
+		tx, err := send(ctx, req, "")
 		if err != nil {
 			return nil, err
 		}

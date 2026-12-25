@@ -38,6 +38,9 @@ type Call struct {
 	acked     chan struct{}
 	ackOnce   sync.Once
 
+	sending sync.Mutex // held while a request is sent
+	astray  string     // the URI that requests could not be sent to
+
 	done     chan struct{}
 	doneOnce sync.Once
 	reason   string
@@ -112,8 +115,43 @@ func (d *Call) Bye(ctx context.Context) error {
 func (d *Call) bye(ctx context.Context) error {
 	defer d.end("local hangup")
 	req := d.request(BYE, d.nextSeq())
-	_, err := d.ua.roundTrip(ctx, req, d.nextSeq, nil, nil)
+	_, err := d.ua.exchange(ctx, d.send, req, d.nextSeq, nil, nil)
 	return err
+}
+
+// send sends a request within the dialog to the first of its route set, or
+// if there is none, to where the peer says it is (RFC 3261 section 8.1.2). A
+// side that is registered sends everything over the connection it is
+// registered over, and what cannot be sent to the peer goes to the server.
+func (d *Call) send(ctx context.Context, req *Message, branch string) (*clientTx, error) {
+	if d.ua.cfg.Register {
+		return d.ua.send(ctx, req, branch)
+	}
+	next := req.URI
+	if len(d.routes) > 0 {
+		next = d.routes[0]
+	}
+	d.sending.Lock()
+	defer d.sending.Unlock()
+	if d.astray == next {
+		return d.ua.send(ctx, req, branch)
+	}
+	flow, _ := d.ua.flow(ctx)
+	a, err := ParseAddr(next)
+	if err == nil {
+		var c *conn
+		if c, err = d.ua.reach(ctx, a.URI, d.Source, flow); err == nil && !c.outbound {
+			var tx *clientTx
+			if tx, err = d.ua.sendOver(c, req, branch); err == nil {
+				return tx, nil
+			}
+		}
+	}
+	if err != nil {
+		d.astray = next
+		d.ua.log.Debug("the peer is not where it says", "reason", err.Error())
+	}
+	return d.ua.send(ctx, req, branch)
 }
 
 func (d *Call) resendACK() {
@@ -121,7 +159,11 @@ func (d *Call) resendACK() {
 	ack, branch := d.ack, d.ackBranch
 	d.mu.Unlock()
 	if ack != nil {
-		d.ua.send(context.Background(), ack, branch)
+		d.ua.wg.Add(1)
+		go func() { // what called this reads what arrives
+			defer d.ua.wg.Done()
+			d.send(context.Background(), ack, branch)
+		}()
 	}
 }
 
@@ -290,7 +332,7 @@ func (ua *UA) Invite(ctx context.Context, from, to string, offer []byte, onProgr
 	d.mu.Lock()
 	d.ack, d.ackBranch = ack, branch
 	d.mu.Unlock()
-	if _, err := ua.send(context.Background(), ack, branch); err != nil {
+	if _, err := d.send(context.Background(), ack, branch); err != nil {
 		d.end("ACK failed")
 		return nil, err
 	}

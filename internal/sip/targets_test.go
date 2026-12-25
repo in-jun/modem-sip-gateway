@@ -9,6 +9,80 @@ import (
 	"time"
 )
 
+// answerBy answers the INVITE that comes to p with headers, and returns once
+// the caller has the call.
+func answerBy(t *testing.T, s *side, p *streamServer, headers ...Header) *Call {
+	t.Helper()
+	got := make(chan *Call, 1)
+	go func() {
+		call, err := s.ua.Invite(context.Background(), "1", "2", []byte("offer"), nil)
+		if err != nil {
+			t.Error(err)
+		}
+		got <- call
+	}()
+	ok := recv(t, p.got, "INVITE").Response(200, "OK", "x")
+	ok.Headers = append(ok.Headers, headers...)
+	p.send(ok)
+	return recv(t, got, "the call")
+}
+
+// expect fails the test unless the next request to p is of method.
+func expect(t *testing.T, p *streamServer, method string) *Message {
+	t.Helper()
+	m := recv(t, p.got, method)
+	if m.Method != method {
+		t.Fatalf("got %s %d, not %s", m.Method, m.Status, method)
+	}
+	return m
+}
+
+func hangUp(t *testing.T, call *Call, p *streamServer) {
+	t.Helper()
+	done := make(chan error, 1)
+	go func() { done <- call.Bye(context.Background()) }()
+	p.send(expect(t, p, BYE).Response(200, "OK", ""))
+	if err := recv(t, done, "the end of BYE"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The requests of a call go to where the peer says it is, or if there is a
+// route to it, to its first hop, and not to the server that the INVITE went
+// to (RFC 3261 section 8.1.2).
+func TestRequestsGoToTheTarget(t *testing.T) {
+	for name, headers := range map[string]func(peer string) []Header{
+		"contact": func(peer string) []Header {
+			return []Header{{"Contact", "<sip:2@" + peer + ">"}}
+		},
+		"route": func(peer string) []Header {
+			return []Header{{"Contact", "<sip:2@127.0.0.1:9>"}, {"Record-Route", "<sip:127.0.0.1:9;lr>"}, {"Record-Route", "<sip:" + peer + ";lr>"}}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			server, peer := newStreamServer(t), newStreamServer(t)
+			s := newSide(t, Config{Transport: "tcp", Server: server.addr, Username: "a"})
+			call := answerBy(t, s, server, headers(peer.addr)...)
+			expect(t, peer, ACK)
+			// The answer that comes once more gets its ACK the same way.
+			again := &Message{Status: 200, Reason: "OK"}
+			again.Add("Via", "SIP/2.0/TCP 127.0.0.1;branch=z9hG4bKold")
+			again.Add("From", call.local)
+			again.Add("To", call.remote)
+			again.Add("Call-ID", call.callID)
+			again.Add("CSeq", "1 INVITE")
+			server.send(again)
+			expect(t, peer, ACK)
+			hangUp(t, call, peer)
+			select {
+			case m := <-server.got:
+				t.Fatalf("%s went to the server", m.Method)
+			default:
+			}
+		})
+	}
+}
+
 // withPassword returns req again, as refused asks for it.
 func withPassword(t *testing.T, req, refused *Message) *Message {
 	t.Helper()
@@ -23,6 +97,59 @@ func withPassword(t *testing.T, req, refused *Message) *Message {
 	req.Set("CSeq", "2 "+req.Method)
 	req.Add("Authorization", ch.Authorize("a", "secret", req.Method, req.URI, 1, "c"))
 	return req
+}
+
+// Over UDP too, and of a call that came in.
+func TestByeGoesToTheTargetOverUDP(t *testing.T) {
+	server, peer := newRawPeer(t), newRawPeer(t)
+	s := newSide(t, Config{Transport: "udp", Server: fmt.Sprintf("127.0.0.1:%d", server.port()), Listen: "127.0.0.1:0", Username: "a", Password: "secret"})
+	to := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: s.ua.LocalPort()}
+	invite := request(INVITE, "z9hG4bKin", "<sip:1@test>;tag=p", "<sip:2@test>", "in", 1)
+	invite.Set("Via", fmt.Sprintf("SIP/2.0/UDP 127.0.0.1:%d;branch=z9hG4bKin", server.port()))
+	invite.Set("Contact", fmt.Sprintf("<sip:1@127.0.0.1:%d>", peer.port()))
+	server.conn.WriteToUDP(invite.Marshal(), to)
+	refused, _ := server.next(2 * time.Second)
+	server.conn.WriteToUDP(withPassword(t, invite, refused).Marshal(), to)
+	call, err := recv(t, s.invites, "INVITE").Answer([]byte("answer"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ok, _ := server.next(time.Second)
+	for ok != nil && ok.Status < 200 {
+		ok, _ = server.next(time.Second)
+	}
+	if ok == nil {
+		t.Fatal("no answer")
+	}
+	ack := request(ACK, "z9hG4bKack", ok.Get("From"), ok.Get("To"), "in", 2)
+	server.conn.WriteToUDP(ack.Marshal(), to)
+	closed(t, call.acked, "ACK")
+	go call.Bye(context.Background())
+	bye, from := peer.next(2 * time.Second)
+	if bye == nil || bye.Method != BYE {
+		t.Fatalf("got %v, not BYE", bye)
+	}
+	peer.conn.WriteToUDP(bye.Response(200, "OK", "").Marshal(), from)
+	closed(t, call.Done(), "the end of the call")
+}
+
+// A peer that is not where it says is reached through the server.
+func TestTargetThatDoesNotAnswer(t *testing.T) {
+	server := newStreamServer(t)
+	s := newSide(t, Config{Transport: "tcp", Server: server.addr, Username: "a"})
+	call := answerBy(t, s, server, Header{"Contact", fmt.Sprintf("<sip:2@127.0.0.1:%d>", freePort(t))})
+	expect(t, server, ACK)
+	hangUp(t, call, server)
+}
+
+// A side that is registered sends everything over the connection it is
+// registered over.
+func TestRegisteredSideStaysAtTheServer(t *testing.T) {
+	server, peer := newStreamServer(t), newStreamServer(t)
+	s := newSide(t, Config{Transport: "tcp", Server: server.addr, Username: "a", Register: true})
+	call := answerBy(t, s, server, Header{"Contact", "<sip:2@" + peer.addr + ">"})
+	expect(t, server, ACK)
+	hangUp(t, call, server)
 }
 
 // An address that means something only in the network or on the host of who
@@ -116,4 +243,12 @@ func TestAnswerOverANewConnection(t *testing.T) {
 	}
 	peer.send(request(ACK, "z9hG4bKnewack", ok.Get("From"), ok.Get("To"), "new", 2))
 	closed(t, call.acked, "ACK")
+	go call.Bye(context.Background())
+	for {
+		if m := recv(t, peer.got, "BYE"); m.Method == BYE {
+			peer.send(m.Response(200, "OK", ""))
+			break
+		}
+	}
+	closed(t, call.Done(), "the end of the call")
 }
