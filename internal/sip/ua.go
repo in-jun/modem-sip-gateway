@@ -783,7 +783,7 @@ func (ua *UA) receive(m *Message, c *conn) {
 	if tx == nil {
 		// An ACK for a 2xx is its own transaction and goes to the dialog.
 		if d := ua.dialogFor(m, false); d != nil {
-			d.gotACK()
+			d.gotACK(m)
 		}
 		return
 	}
@@ -793,7 +793,7 @@ func (ua *UA) receive(m *Message, c *conn) {
 		// too.
 		tx.once.Do(func() { close(tx.acked) })
 		if d := ua.dialogFor(m, false); d != nil {
-			d.gotACK()
+			d.gotACK(m)
 		}
 		return
 	}

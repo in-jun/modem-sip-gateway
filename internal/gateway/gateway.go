@@ -652,8 +652,10 @@ func (g *Gateway) toModem(c *call, m Modem, in *sip.Incoming) {
 	}
 	log.Debug("session description received", "sdp", string(in.Offer))
 	med.signalling = in.Source
-	answer, err := med.accept(in.Offer, addr, g.cfg.SRTP)
-	if err != nil {
+	var description []byte
+	if len(in.Offer) == 0 {
+		description = med.offer(addr, g.cfg.SRTP)
+	} else if description, err = med.accept(in.Offer, addr, g.cfg.SRTP); err != nil {
 		refuse(488, err)
 		return
 	}
@@ -667,13 +669,24 @@ func (g *Gateway) toModem(c *call, m Modem, in *sip.Incoming) {
 		refuse(503, err)
 		return
 	}
-	log.Debug("session description sent", "sdp", string(answer))
-	sc, err := in.Answer(answer)
+	log.Debug("session description sent", "sdp", string(description))
+	sc, err := in.Answer(description)
 	if err != nil {
 		g.fail(c, log, errCanceled)
 		return
 	}
 	defer g.bye(sc, log)
+	if len(in.Offer) == 0 {
+		answer, err := sc.AwaitAnswer(c.ctx)
+		if err == nil {
+			log.Debug("session description received", "sdp", string(answer))
+			err = med.apply(answer, g.cfg.SRTP)
+		}
+		if err != nil {
+			g.fail(c, log, err)
+			return
+		}
+	}
 	g.bridge(c, m, med, sc, log)
 }
 

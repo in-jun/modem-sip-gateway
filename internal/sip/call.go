@@ -20,7 +20,8 @@ type Call struct {
 	routes                      []string
 	keep                        keeping // what the peer told about keep-alives for this call
 
-	// RemoteSDP is the session description of the other side.
+	// RemoteSDP is the session description of the other side. Of a call that
+	// was taken with an offer it is what AwaitAnswer returned.
 	RemoteSDP []byte
 	// Source is the address the other side's messages came from when the
 	// call was set up.
@@ -109,7 +110,33 @@ func (d *Call) resendACK() {
 	}
 }
 
-func (d *Call) gotACK() { d.ackOnce.Do(func() { close(d.acked) }) }
+// gotACK takes the ACK of the 2xx, with the answer if the 2xx had the offer.
+func (d *Call) gotACK(m *Message) {
+	d.ackOnce.Do(func() {
+		d.mu.Lock()
+		if len(d.RemoteSDP) == 0 {
+			d.RemoteSDP = m.Body
+		}
+		d.mu.Unlock()
+		close(d.acked)
+	})
+}
+
+// AwaitAnswer waits for the ACK of a call that was taken with an offer, and
+// returns the answer it carries.
+func (d *Call) AwaitAnswer(ctx context.Context) ([]byte, error) {
+	select {
+	case <-d.acked:
+	case <-d.done:
+		return nil, errors.New("sip: the call ended before its ACK")
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	if len(d.RemoteSDP) == 0 {
+		return nil, errors.New("sip: the ACK has no answer to the offer")
+	}
+	return d.RemoteSDP, nil
+}
 
 // handle answers a request received within the dialog.
 func (d *Call) handle(tx *serverTx) {
@@ -269,8 +296,10 @@ type Incoming struct {
 	key string
 
 	// From is the caller; To is the user part of the address called.
-	From  Addr
-	To    string
+	From Addr
+	To   string
+	// Offer is the caller's session description. If it is empty, the caller
+	// leaves the offer to this side (RFC 3261 section 13.2.1).
 	Offer []byte
 	// Request is the INVITE.
 	Request *Message
@@ -344,7 +373,9 @@ func (in *Incoming) Reject(status int, reason string, headers ...Header) {
 	})
 }
 
-// Answer accepts the call with the session description answer.
+// Answer accepts the call with the session description answer, which is an
+// offer if the caller made none: AwaitAnswer then returns what it is
+// answered.
 func (in *Incoming) Answer(answer []byte) (*Call, error) {
 	var d *Call
 	err := errors.New("sip: call already finished")

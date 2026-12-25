@@ -381,6 +381,39 @@ func newRigWith(t *testing.T, secure bool, mod func(peer *sip.Config, gw *Config
 	return r
 }
 
+// newRigTo returns a rig without a peer, whose gateway has its trunk at
+// server over TCP.
+func newRigTo(t *testing.T, secure bool, server string) *rig {
+	t.Helper()
+	r := &rig{t: t, modem: newFakeModem(), audio: make(chan *fakeAudio, 4), served: make(chan error, 1)}
+	gw, err := New(Config{Number: "+821000000000", TrunkPrefix: "0", SRTP: secure, Logger: slog.New(slog.NewTextHandler(&r.log, nil)),
+		OpenAudio: func() (Audio, Audio, error) {
+			a := newAudio(8700)
+			r.audio <- a
+			return a, a, nil
+		}}, sip.Config{Transport: "tcp", Server: server, Domain: "test", Username: "line"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := gw.Start(); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	r.gw, r.stop = gw, cancel
+	go func() { r.served <- gw.Serve(ctx, r.modem) }()
+	eventually(t, "the gateway to serve the modem", func() bool {
+		gw.mu.Lock()
+		defer gw.mu.Unlock()
+		return gw.modem != nil
+	})
+	t.Cleanup(func() {
+		cancel()
+		within(t, r.served, "Serve to return")
+		gw.Close()
+	})
+	return r
+}
+
 // peerMedia is the trunk peer's end of a call's audio.
 type peerMedia struct {
 	med   *media

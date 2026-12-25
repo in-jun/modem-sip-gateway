@@ -52,7 +52,7 @@ A `POST` may carry an `Idempotency-Key` header: a repeat gets the first answer a
 ## Limits
 
 - One modem and one call at a time.
-- Audio is G.711 at 8 kHz. No early media, hold or transfer, and no call from the trunk without a session description.
+- Audio is G.711 at 8 kHz. No early media, hold or transfer.
 - With `-sip-register` over UDP the server has to answer a digest challenge for its calls to be taken. Over TCP and TLS it does not.
 - The HTTP interface is plain HTTP, for a private network or a TLS proxy.
 - Calls and messages are kept in memory, the last thousand of each. A message that is still queued when the service stops is reported as failed.
