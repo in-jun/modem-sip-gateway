@@ -93,6 +93,8 @@ func quectelHTTP(ctx context.Context, m *Modem, method, url, contentType string,
 		return nil, fmt.Errorf("modem: no outcome of the HTTP request")
 	case <-m.at.Closed():
 		return nil, at.ErrClosed
+	case <-ctx.Done():
+		return nil, ctx.Err()
 	}
 	// "<err>[,<status>[,<content length>]]"
 	if len(result) == 0 {

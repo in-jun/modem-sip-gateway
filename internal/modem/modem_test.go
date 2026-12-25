@@ -82,7 +82,7 @@ func TestInit(t *testing.T) {
 	if m.IMEI != "490154203237518" {
 		t.Fatalf("IMEI = %q", m.IMEI)
 	}
-	want := []string{"ATE0", "AT+CMEE=1", "AT+CMGF=0", `AT+CPMS="SM","SM","SM"`, "AT+CNMI=2,1,0,1,0", "AT^DSCI=1", "AT+QMIC=8192,8192", "AT+QRXGAIN=8192", "AT+CGSN", "AT+CPIN?"}
+	want := []string{"ATE0", "AT+CMEE=1", "AT+CGSN", "AT+CPIN?", "AT+CMGF=0", `AT+CPMS="SM","SM","SM"`, "AT+CNMI=2,1,0,1,0", "AT^DSCI=1", "AT+QMIC=8192,8192", "AT+QRXGAIN=8192"}
 	if got := s.commands(); !reflect.DeepEqual(got, want) {
 		t.Fatalf("commands = %q", got)
 	}

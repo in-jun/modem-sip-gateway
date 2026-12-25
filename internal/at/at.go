@@ -113,6 +113,11 @@ func (c *Conn) read() {
 				buf, raw = buf[k:], raw-k
 				continue
 			}
+			// The data prompt has no line end, and a line may follow it.
+			if s := bytes.TrimLeft(buf, "\r\n"); bytes.HasPrefix(s, []byte("> ")) && c.sendData() {
+				buf = s[2:]
+				continue
+			}
 			i := bytes.IndexByte(buf, '\n')
 			if i < 0 {
 				break
@@ -125,8 +130,7 @@ func (c *Conn) read() {
 				c.line(line)
 			}
 		}
-		// The data prompt has no line end.
-		if s := strings.TrimLeft(string(buf), "\r\n"); s == "> " || s == ">" {
+		if s := strings.TrimLeft(string(buf), "\r\n"); s == ">" { // the space may be left out
 			if c.sendData() {
 				buf = buf[:0]
 			}
@@ -191,6 +195,12 @@ func final(command, line string) (ok, isFinal bool) {
 	return false, false
 }
 
+// ends reports whether line ends the response to command.
+func ends(command, line string) bool {
+	_, isFinal := final(command, line)
+	return isFinal
+}
+
 // shown returns the command as the trace and errors show it.
 func (cmd Command) shown() string {
 	if name, _, set := strings.Cut(cmd.Text, "="); set && cmd.Private {
@@ -205,6 +215,8 @@ func (c *Conn) line(line string) {
 	if c.Trace != nil {
 		if p != nil && line == p.cmd.Text { // the echo
 			c.Trace(false, p.cmd.shown())
+		} else if p != nil && p.cmd.Private && !ends(p.cmd.Text, line) && !c.isURC(line) {
+			c.Trace(false, "…")
 		} else {
 			c.Trace(false, line)
 		}

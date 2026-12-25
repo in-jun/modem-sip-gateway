@@ -267,21 +267,28 @@ func (m *Modem) onURC(line string) {
 
 func (m *Modem) init(ctx context.Context) error {
 	steps := append([]string{
-		"ATE0",
-		"AT+CMEE=1",
 		"AT+CMGF=0",              // messages in PDU mode
 		`AT+CPMS="SM","SM","SM"`, // message storage on the SIM
 		"AT+CNMI=2,1,0,1,0",      // tell of each stored message, and hand each status report over
 	}, m.profile.Init...)
 	steps = append(steps, m.profile.USBAudioInit...)
-	for _, cmd := range steps {
-		if err := m.at.Run(ctx, cmd); err != nil {
-			return fmt.Errorf("modem: init: %w", err)
+	run := func(steps ...string) error {
+		for _, cmd := range steps {
+			if err := m.at.Run(ctx, cmd); err != nil {
+				return fmt.Errorf("modem: init: %w", err)
+			}
 		}
+		return nil
+	}
+	if err := run("ATE0", "AT+CMEE=1"); err != nil {
+		return err
 	}
 	lines, err := m.at.Do(ctx, at.Command{Text: "AT+CGSN"})
-	if err != nil || len(lines) == 0 {
-		return fmt.Errorf("modem: cannot read the IMEI: %v", err)
+	if err != nil {
+		return fmt.Errorf("modem: cannot read the IMEI: %w", err)
+	}
+	if len(lines) == 0 {
+		return errors.New("modem: the answer has no IMEI")
 	}
 	m.IMEI = strings.TrimSpace(lines[0])
 	pin, err := m.at.Query(ctx, "AT+CPIN?", "+CPIN:")
@@ -291,7 +298,9 @@ func (m *Modem) init(ctx context.Context) error {
 	if len(pin) == 0 || pin[0] != "READY" {
 		return fmt.Errorf("modem: SIM is not ready: %v", pin)
 	}
-	return nil
+	// The modem may keep some of these settings, so none is made before it is
+	// known to be of use: without a SIM it is opened again and again.
+	return run(steps...)
 }
 
 // Status is where the modem stands with the network.
@@ -313,14 +322,16 @@ var technologies = map[string]string{
 // Status asks the modem where it stands with the network.
 func (m *Modem) Status(ctx context.Context) (Status, error) {
 	var s Status
-	// "+CREG: <n>,<stat>": 1 is registered at home, 5 roaming.
+	// "+CREG: <n>,<stat>": registered at home is 1, or 9 where falling
+	// back to another network for calls is not preferred; roaming is 5, or 10.
 	lines, err := m.at.Query(ctx, "AT+CREG?", "+CREG:")
 	if err != nil {
 		return s, err
 	}
 	if len(lines) > 0 {
 		if f := at.Fields(lines[0]); len(f) >= 2 {
-			s.Registered, s.Roaming = f[1] == "1" || f[1] == "5", f[1] == "5"
+			s.Roaming = f[1] == "5" || f[1] == "10"
+			s.Registered = s.Roaming || f[1] == "1" || f[1] == "9"
 		}
 	}
 	// "+COPS: <mode>[,<format>,<oper>[,<AcT>]]"
@@ -417,12 +428,19 @@ func (m *Modem) voiceOn(ctx context.Context) error {
 	return nil
 }
 
+const (
+	// networkWait is how long a command that needs the network's part in a
+	// call may take, and submitWait one that hands it a message.
+	networkWait = 90 * time.Second
+	submitWait  = 120 * time.Second
+)
+
 // Answer accepts the incoming call.
 func (m *Modem) Answer(ctx context.Context) error {
 	if err := m.voiceOn(ctx); err != nil {
 		return err
 	}
-	_, err := m.at.Do(ctx, at.Command{Text: "ATA", Timeout: 30 * time.Second})
+	_, err := m.at.Do(ctx, at.Command{Text: "ATA", Timeout: networkWait})
 	return err
 }
 
@@ -458,7 +476,8 @@ func (m *Modem) Dial(ctx context.Context, number string) error {
 
 // Hangup ends every call.
 func (m *Modem) Hangup(ctx context.Context) error {
-	return m.at.Run(ctx, "AT+CHUP")
+	_, err := m.at.Do(ctx, at.Command{Text: "AT+CHUP", Timeout: networkWait})
+	return err
 }
 
 // SendTone sends one DTMF digit to the far end.
@@ -483,7 +502,7 @@ type Message struct {
 func (m *Modem) Messages(ctx context.Context) ([]Message, error) {
 	// Status 4 is "all" in PDU mode: one listing, of which the received are
 	// taken, unread (0) and read (1) (3GPP TS 27.005 section 3.1).
-	lines, err := m.at.Do(ctx, at.Command{Text: "AT+CMGL=4", Prefix: "+CMGL:", Timeout: 30 * time.Second})
+	lines, err := m.at.Do(ctx, at.Command{Text: "AT+CMGL=4", Prefix: "+CMGL:", Timeout: 30 * time.Second, Private: true})
 	if err != nil {
 		return nil, err
 	}
@@ -515,7 +534,7 @@ func (m *Modem) DeleteMessage(ctx context.Context, index int) error {
 // message reference it was given.
 func (m *Modem) SendMessage(ctx context.Context, pdu string, length int) (int, error) {
 	lines, err := m.at.Do(ctx, at.Command{Text: "AT+CMGS=" + strconv.Itoa(length), Prefix: "+CMGS:",
-		Data: []byte(pdu + "\x1a"), Timeout: 60 * time.Second})
+		Data: []byte(pdu + "\x1a"), Timeout: submitWait})
 	if err != nil {
 		return 0, err
 	}
