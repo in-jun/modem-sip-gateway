@@ -52,7 +52,7 @@ func parse(args []string) (*options, error) {
 	fs.StringVar(&o.server, "sip-server", "", "SIP server of the trunk, host or host:port (required)")
 	fs.StringVar(&o.transport, "sip-transport", "udp", "udp, tcp or tls")
 	fs.StringVar(&o.username, "sip-username", "", "user name of the trunk")
-	fs.BoolVar(&o.register, "sip-register", false, "register at the server and take calls over that connection")
+	fs.BoolVar(&o.register, "sip-register", false, "register at the server; calls come over that connection with tcp or tls, and over udp from a server that answers a digest challenge")
 	fs.StringVar(&o.listen, "sip-listen", "", "address to take SIP requests on, authenticated by digest")
 	fs.StringVar(&o.number, "number", "", "phone number of the line, international form (required)")
 	fs.StringVar(&o.trunkPrefix, "trunk-prefix", number.DefaultTrunkPrefix, "what the network puts before national numbers")
@@ -78,6 +78,9 @@ func parse(args []string) (*options, error) {
 	}
 	if err := fs.Parse(args); err != nil {
 		return nil, err
+	}
+	if fs.NArg() > 0 { // the flags after it would not be seen
+		return nil, fmt.Errorf("unexpected argument %q", fs.Arg(0))
 	}
 	if o.server == "" || o.number == "" {
 		return nil, errors.New("-sip-server and -number are required")
@@ -197,10 +200,9 @@ func run() error {
 			return err
 		}
 		defer server.Close()
-		cfg.OnCall = server.OnCall
+		cfg.OnCall, cfg.Report = server.OnCall, server.Report
 		if o.webhookURL != "" {
 			cfg.Deliver = server.Deliver
-			cfg.Report = server.Report
 		}
 	}
 	gw, err := gateway.New(cfg, sip.Config{
@@ -225,7 +227,7 @@ func run() error {
 		if err != nil {
 			return err
 		}
-		httpServer := &http.Server{Handler: server.Handler(gw), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute}
+		httpServer := &http.Server{Handler: server.Handler(gw), ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 30 * time.Second, IdleTimeout: 2 * time.Minute}
 		go httpServer.Serve(listener)
 		defer httpServer.Close()
 	}

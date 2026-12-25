@@ -47,15 +47,17 @@ curl -H "Authorization: Bearer $(cat api-token)" -H 'Content-Type: application/j
     -d '{"to":"+821012345678","text":"hello"}' http://127.0.0.1:8080/v1/messages
 ```
 
-A `POST` may carry an `Idempotency-Key` header. Events are posted to the webhook, signed as [Standard Webhooks](https://www.standardwebhooks.com/) describes: `call.initiated`, `call.ringing`, `call.answered`, `call.hangup`, `message.sent`, `message.delivered`, `message.failed`, `message.received`.
+A `POST` may carry an `Idempotency-Key` header: a repeat gets the first answer and sends nothing, but a refused request may be tried again with its key. Events are posted to the webhook, signed as [Standard Webhooks](https://www.standardwebhooks.com/) describes: `call.initiated`, `call.ringing`, `call.answered`, `call.hangup`, `message.sent`, `message.delivered`, `message.failed`, `message.received`.
 
 ## Limits
 
 - One modem and one call at a time.
-- Audio is G.711 at 8 kHz. No early media, hold or transfer.
+- Audio is G.711 at 8 kHz. No early media, hold or transfer, and no call from the trunk without a session description.
+- With `-sip-register` over UDP the server has to answer a digest challenge for its calls to be taken. Over TCP and TLS it does not.
 - The HTTP interface is plain HTTP, for a private network or a TLS proxy.
-- Calls and messages are kept in memory, the last thousand of each.
-- Receiving multimedia messages needs the webhook.
+- Calls and messages are kept in memory, the last thousand of each. A message that is still queued when the service stops is reported as failed.
+- The modem is set to messages in PDU mode on the SIM and to unchanged audio levels. Some modems keep these settings.
+- Receiving multimedia messages needs the webhook, and sending them `-mmsc`. Without a webhook, received texts go to the trunk as SIP `MESSAGE`.
 
 ## Test
 

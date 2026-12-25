@@ -11,8 +11,11 @@ udevadm control --reload && udevadm trigger
 systemctl enable --now modem-sip-gateway
 ```
 
+A modem service that runs already keeps the ports it has opened: plug the
+modem in again.
+
 Add a `LoadCredential=` line to the unit for each further secret
-(`api-token`, `webhook-secret`).
+(`api-token`, `webhook-secret`, `tls-certificate`, `tls-key`).
 
 The modem must present its USB audio interface, which is a setting kept in
 the modem; the module's manual tells how to turn it on.

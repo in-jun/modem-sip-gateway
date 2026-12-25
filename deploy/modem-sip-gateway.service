@@ -12,6 +12,8 @@ StateDirectory=modem-sip-gateway
 SupplementaryGroups=dialout audio
 Restart=always
 RestartSec=5
+# A message that is being sent is waited for, up to four minutes.
+TimeoutStopSec=300
 
 [Install]
 WantedBy=multi-user.target
