@@ -44,6 +44,7 @@ type conn struct {
 	heard  atomic.Int64  // when a message last arrived, in nanoseconds
 	pinged atomic.Bool   // a ping this side sent waits for its pong
 	pong   chan struct{} // a pong arrived
+	told   chan struct{} // the server told something else about keep-alives
 	blanks int           // empty lines read that were not a pong
 }
 
@@ -181,7 +182,7 @@ func (ua *UA) flow(ctx context.Context) (*conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	c := &conn{ua: ua, stream: stream, outbound: true, done: make(chan struct{}), pong: make(chan struct{}, 1)}
+	c := &conn{ua: ua, stream: stream, outbound: true, done: make(chan struct{}), pong: make(chan struct{}, 1), told: make(chan struct{}, 1)}
 	ua.out = c
 	ua.wg.Add(3)
 	go ua.readStream(c)

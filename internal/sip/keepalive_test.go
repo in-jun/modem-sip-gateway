@@ -168,6 +168,7 @@ func TestKeepAgreed(t *testing.T) {
 func TestKeepNoPong(t *testing.T) {
 	set(t, &streamKeepInterval, 30*time.Millisecond)
 	set(t, &pongTimeout, 60*time.Millisecond)
+	set(t, &recoveryBase, 10*time.Millisecond)
 	addr, events := streamPeer(t, ";keep=0", false, true)
 	newSide(t, Config{Transport: "tcp", Server: addr, Username: "a", Register: true})
 	next(t, events, "register")
@@ -215,6 +216,7 @@ func TestPingNoAnswer(t *testing.T) {
 // A registrar over UDP that stops answering and answers again may have lost
 // the registration: it is made again each time.
 func TestRegistersAgainAfterSilence(t *testing.T) {
+	set(t, &recoveryBase, 10*time.Millisecond)
 	set(t, &pingInterval, 20*time.Millisecond)
 	set(t, &timerTimeout, 100*time.Millisecond)
 	sock, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
@@ -370,6 +372,7 @@ func TestBindingFails(t *testing.T) {
 	set(t, &datagramKeepInterval, 30*time.Millisecond)
 	set(t, &datagramKeepSpread, 5*time.Millisecond)
 	set(t, &stunRTO, 2*time.Millisecond)
+	set(t, &recoveryBase, 10*time.Millisecond)
 	refuse := func(req []byte, _ *net.UDPAddr) []byte {
 		resp := make([]byte, stunHeaderLen)
 		binary.BigEndian.PutUint16(resp, stunBindingError)

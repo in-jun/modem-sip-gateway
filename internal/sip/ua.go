@@ -66,6 +66,7 @@ type UA struct {
 	flowMu     sync.Mutex
 	out        *conn
 	flowLost   chan struct{}
+	kept       atomic.Bool // the server answered a keep-alive on the flow
 
 	mu       sync.Mutex
 	auth     *Authenticator  // for requests that come another way than over the connection this side opened; nil without a password
@@ -980,13 +981,22 @@ func (ua *UA) register(ctx context.Context, expires time.Duration) (time.Duratio
 	req.Add("Expires", strconv.Itoa(int(expires.Seconds())))
 	req.Add("Allow", ua.allow)
 	resp, err := ua.roundTrip(ctx, req, nextSeq, nil, nil)
+	if c.outbound && (err != nil || resp.Status == 408) {
+		// Nothing comes over it: the next request goes over a new one.
+		ua.drop(c, errors.New("sip: no answer to REGISTER"))
+	}
 	if err != nil {
 		return 0, err
 	}
 	if resp.Status < 200 || resp.Status > 299 {
 		return 0, refusal(resp)
 	}
-	ua.setKeeping(keepingOf(resp))
+	if k := keepingOf(resp); k != ua.setKeeping(k) {
+		select {
+		case c.told <- struct{}{}:
+		default:
+		}
+	}
 	granted := expires
 	if v := resp.Get("Expires"); v != "" {
 		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil {
@@ -996,11 +1006,19 @@ func (ua *UA) register(ctx context.Context, expires time.Duration) (time.Duratio
 	// Of the contacts that are registered, the one this request gave tells
 	// how long it stays (RFC 3261 section 10.2.4).
 	mine, _ := ParseAddr(ua.contact(c))
+	// A server may show another address in it: the instance tells then.
+	found := false
 	for _, v := range resp.Values("Contact") {
-		if a, err := ParseAddr(v); err == nil && a.URI.User == mine.URI.User && strings.EqualFold(a.URI.Host, mine.URI.Host) && a.URI.Port == mine.URI.Port {
-			if n, err := strconv.Atoi(a.Param("expires")); err == nil {
-				granted = time.Duration(n) * time.Second
-			}
+		a, err := ParseAddr(v)
+		if err != nil {
+			continue
+		}
+		same := a.URI.User == mine.URI.User && strings.EqualFold(a.URI.Host, mine.URI.Host) && a.URI.Port == mine.URI.Port
+		if !same && (found || a.Param("+sip.instance") != ua.instanceID()) {
+			continue
+		}
+		if n, err := strconv.Atoi(a.Param("expires")); err == nil {
+			granted, found = time.Duration(n)*time.Second, found || same
 		}
 	}
 	return granted, nil
@@ -1037,15 +1055,36 @@ func (ua *UA) registerLoop() {
 		}
 	}
 	failures := 0
+	var formed time.Time // when the flow was registered over; zero without one
+	answered := false    // keep-alives are in use on it: the server answers them
+	// ended takes the end of the flow, and reports whether it was a success:
+	// a keep-alive was answered on it, or if none are in use, it stood for the
+	// base time (RFC 5626 section 4.5).
+	ended := func() (success bool) {
+		set(false)
+		if success = ua.kept.Swap(false); !answered {
+			success = !formed.IsZero() && time.Since(formed) >= recoveryBase
+		}
+		if formed = (time.Time{}); success {
+			failures = 0
+		}
+		return success
+	}
 	for {
+		// A loss that was told before this attempt does not concern it.
+		select {
+		case <-ua.flowLost:
+		default:
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), timerTimeout)
 		granted, err := ua.register(ctx, ua.cfg.Expires)
 		cancel()
+		lost := ua.flowLost
 		var wait time.Duration
 		if err != nil {
-			set(false)
+			ended()
 			failures++
-			wait = recoveryWait(failures)
+			lost, wait = nil, recoveryWait(failures) // also when the server closes the connection
 			var refused *StatusError
 			if errors.As(err, &refused) && refused.RetryAfter > wait {
 				wait = refused.RetryAfter
@@ -1053,7 +1092,9 @@ func (ua *UA) registerLoop() {
 			ua.log.Warn("registration failed", "error", err.Error(), "again_in", wait.Round(time.Second).String())
 		} else {
 			set(true)
-			failures = 0
+			if answered = ua.keeping().answered; formed.IsZero() {
+				formed = time.Now()
+			}
 			// Refresh well before the registration expires.
 			if wait = granted / 2; wait < 5*time.Second {
 				wait = 5 * time.Second
@@ -1062,8 +1103,19 @@ func (ua *UA) registerLoop() {
 		select {
 		case <-ua.closed:
 			return
-		case <-ua.flowLost:
-			set(false)
+		case <-time.After(wait):
+			continue
+		case <-lost:
+		}
+		if ended() {
+			continue
+		}
+		failures++
+		wait = recoveryWait(failures)
+		ua.log.Warn("the flow was lost soon after the registration", "again_in", wait.Round(time.Second).String())
+		select {
+		case <-ua.closed:
+			return
 		case <-time.After(wait):
 		}
 	}

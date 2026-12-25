@@ -151,10 +151,13 @@ func willing(req, resp *Message) {
 // keepParam finds a "keep" Via parameter that has no value.
 var keepParam = regexp.MustCompile(`(?i)(;\s*)keep(\s*;|\s*$)`)
 
-func (ua *UA) setKeeping(k keeping) {
+// setKeeping takes what the registration told, and returns what it had told
+// before.
+func (ua *UA) setKeeping(k keeping) (before keeping) {
 	ua.mu.Lock()
-	ua.keep = k
-	ua.mu.Unlock()
+	defer ua.mu.Unlock()
+	before, ua.keep = ua.keep, k
+	return before
 }
 
 // blank takes an empty line read between messages. It is the pong when a
@@ -162,6 +165,7 @@ func (ua *UA) setKeeping(k keeping) {
 func (c *conn) blank() {
 	if c.pinged.CompareAndSwap(true, false) {
 		c.blanks = 0
+		c.ua.kept.Store(true)
 		select {
 		case c.pong <- struct{}{}:
 		default:
@@ -182,6 +186,8 @@ func (ua *UA) keepStream(c *conn) {
 		select {
 		case <-c.done:
 			return
+		case <-c.told:
+			continue // the wait is another now
 		case <-time.After(ua.keeping().wait(true)):
 		}
 		expect := ua.keeping().answered
@@ -310,6 +316,7 @@ func (ua *UA) bind() error {
 			if before != "" && before != a.mapped {
 				return errors.New("sip: the address the server sees has changed")
 			}
+			ua.kept.Store(true)
 			return nil
 		case <-time.After(wait):
 		}
