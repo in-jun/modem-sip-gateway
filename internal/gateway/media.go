@@ -11,6 +11,7 @@ import (
 	"net"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/in-jun/modem-sip-gateway/internal/alsa"
@@ -81,7 +82,9 @@ type media struct {
 	keysOut  int // the keys of the line that were sent as events
 	keysIn   int // the events of the peer that were keys
 
-	playout *playout.Buffer // what was received and waits to be played
+	playout   *playout.Buffer // what was received and waits to be played
+	tones     chan byte       // the digits the peer sent
+	receivers sync.WaitGroup
 }
 
 // newMedia binds an even port for RTP and the next one for RTCP.
@@ -111,7 +114,7 @@ func newMedia() (*media, error) {
 		// not wrap before the peer has heard it (RFC 4568 section 6.4).
 		var r [20]byte
 		rand.Read(r[:])
-		return &media{rtp: a, rtcp: b, port: port, key: key, playout: playout.New(),
+		return &media{rtp: a, rtcp: b, port: port, key: key, playout: playout.New(), tones: make(chan byte, toneQueue),
 			seq: binary.BigEndian.Uint16(r[16:]) & 0x7fff, ts: binary.BigEndian.Uint32(r[4:]),
 			ssrc: binary.BigEndian.Uint32(r[0:]), sessionID: uint64(binary.BigEndian.Uint32(r[4:])),
 			cname: hex.EncodeToString(r[8:16])}, nil
@@ -301,16 +304,44 @@ func (m *media) from(addr *net.UDPAddr, remote *atomic.Pointer[net.UDPAddr]) boo
 	return true
 }
 
-// run carries audio between the modem and the peer until ctx is done or a
-// side fails. Key tones in the captured audio are sent to the peer as RFC
-// 4733 events; onTone is called with each digit the peer sends.
-func (m *media) run(ctx context.Context, capture, playback Audio, onTone func(byte)) error {
+// forget drops the audio that has come so far.
+func (m *media) forget() error {
+	raw, err := m.rtp.SyscallConn()
+	if err != nil {
+		return err
+	}
+	var b [1]byte
+	return raw.Read(func(fd uintptr) bool {
+		for {
+			if _, _, err := syscall.Recvfrom(int(fd), b[:], syscall.MSG_DONTWAIT); err != nil && err != syscall.EINTR {
+				return true
+			}
+		}
+	})
+}
+
+// listen has what the peer sends taken in from now on, until the session is
+// closed. What comes before run plays it waits, with the time it came at.
+func (m *media) listen() {
+	for _, conn := range []*net.UDPConn{m.rtp, m.rtcp} {
+		m.receivers.Add(1)
+		go func() {
+			defer m.receivers.Done()
+			m.receive(conn)
+		}()
+	}
+}
+
+// run carries audio between the modem and the peer, which is listened to,
+// until ctx is done or a side fails. Key tones in the captured audio are
+// sent to the peer as RFC 4733 events.
+func (m *media) run(ctx context.Context, capture, playback Audio) error {
 	m.mu.Lock()
 	m.lastSeen = time.Now()
 	m.mu.Unlock()
-	errs := make(chan error, 4)
+	errs := make(chan error, 2)
 	stop := make(chan struct{})
-	var senders, others sync.WaitGroup
+	var senders, players sync.WaitGroup
 	start := func(wg *sync.WaitGroup, f func() error) {
 		wg.Add(1)
 		go func() {
@@ -319,10 +350,8 @@ func (m *media) run(ctx context.Context, capture, playback Audio, onTone func(by
 		}()
 	}
 	start(&senders, func() error { return m.send(capture) })
-	start(&others, func() error { return m.receive(m.rtp, onTone) })
-	start(&others, func() error { return m.receive(m.rtcp, onTone) })
 	// The device sets the pace: a write waits until there is room for it.
-	start(&others, func() error {
+	start(&players, func() error {
 		frames := make([]int16, playout.Tick)
 		for {
 			select {
@@ -347,10 +376,11 @@ func (m *media) run(ctx context.Context, capture, playback Audio, onTone func(by
 	capture.Stop()
 	senders.Wait() // the sender owns the outgoing packet state
 	m.sendRTCP(true)
-	m.close() // ends both receivers
+	m.close()
+	m.receivers.Wait()
 	playback.Stop()
 	close(stop)
-	others.Wait()
+	players.Wait()
 	return err
 }
 
@@ -527,7 +557,7 @@ func (v *events) next(p *rtp.Packet) byte {
 }
 
 // receive handles what arrives on one socket.
-func (m *media) receive(conn *net.UDPConn, onTone func(byte)) error {
+func (m *media) receive(conn *net.UDPConn) {
 	buf := make([]byte, 2048) // 200 ms of audio (RFC 3551 section 4.2), encrypted
 	var keys events
 	remote := &m.remote
@@ -537,7 +567,7 @@ func (m *media) receive(conn *net.UDPConn, onTone func(byte)) error {
 	for {
 		n, from, err := conn.ReadFromUDP(buf)
 		if err != nil {
-			return nil // closed
+			return // closed
 		}
 		packet := buf[:n]
 		now := time.Now()
@@ -582,7 +612,10 @@ func (m *media) receive(conn *net.UDPConn, onTone func(byte)) error {
 				m.mu.Lock()
 				m.keysIn++
 				m.mu.Unlock()
-				onTone(d)
+				select {
+				case m.tones <- d:
+				default:
+				}
 			}
 			continue
 		}

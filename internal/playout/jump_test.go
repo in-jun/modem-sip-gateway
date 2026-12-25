@@ -126,3 +126,34 @@ func TestPauseEndsDelay(t *testing.T) {
 	}
 	t.Error("nothing is played after the pause")
 }
+
+// Audio that waited for the device to open is played from where somebody
+// speaks: the silence before it goes at once, and nothing of the speech.
+func TestSilenceBeforeTheStart(t *testing.T) {
+	for _, silence := range []int{0, 6, 50} { // packets
+		sig := append(make([]int16, silence*160), voice(120, 2*rate)...)
+		b, t0 := New(), time.Unix(1000, 0)
+		const opened = 13 // packets come before the device is open
+		var out []int16
+		for i := range 100 {
+			at := t0.Add(time.Duration(i) * 20 * time.Millisecond)
+			b.Put(1, uint32(i*160), sig[i*160:(i+1)*160], at)
+			if i >= opened {
+				f := make([]int16, 2*Tick)
+				b.Get(f, at.Add(time.Millisecond))
+				out = append(out, f...)
+			}
+		}
+		if n := b.Stats().Shortened; n > 0 && silence > opened {
+			t.Errorf("with %d packets of silence first, audio is shortened %d times", silence, n)
+		}
+		start := 0
+		for start < len(out) && out[start] == 0 {
+			start++
+		}
+		first := silence * 160
+		if n := 40; !same(out[start:start+n], sig[first:first+n]) {
+			t.Errorf("with %d packets of silence first, the voice does not start as it was sent", silence)
+		}
+	}
+}

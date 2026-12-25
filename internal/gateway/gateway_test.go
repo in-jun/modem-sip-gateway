@@ -15,7 +15,9 @@ import (
 	"time"
 
 	"github.com/in-jun/modem-sip-gateway/internal/at"
+	"github.com/in-jun/modem-sip-gateway/internal/g711"
 	"github.com/in-jun/modem-sip-gateway/internal/modem"
+	"github.com/in-jun/modem-sip-gateway/internal/rtp"
 	"github.com/in-jun/modem-sip-gateway/internal/sdp"
 	"github.com/in-jun/modem-sip-gateway/internal/sip"
 	"github.com/in-jun/modem-sip-gateway/internal/srtp"
@@ -38,6 +40,7 @@ type fakeModem struct {
 	causeErr error
 	posted   []string
 	postErr  error
+	answers  chan struct{} // unless nil, what an answer waits for
 }
 
 func newFakeModem() *fakeModem {
@@ -66,6 +69,9 @@ func (f *fakeModem) Calls(context.Context) ([]modem.Call, error) {
 }
 func (f *fakeModem) Answer(context.Context) error {
 	f.commands <- "answer"
+	if f.answers != nil {
+		<-f.answers
+	}
 	f.mu.Lock()
 	for i := range f.calls {
 		f.calls[i].State = modem.Active
@@ -425,10 +431,11 @@ type peerMedia struct {
 
 func (p *peerMedia) start() {
 	ctx, cancel := context.WithCancel(context.Background())
-	p.audio, p.heard, p.stop, p.done = newAudio(-4700), make(chan byte, 16), cancel, make(chan struct{})
+	p.audio, p.heard, p.stop, p.done = newAudio(-4700), p.med.tones, cancel, make(chan struct{})
+	p.med.listen()
 	go func() {
 		defer close(p.done)
-		p.med.run(ctx, p.audio, p.audio, func(d byte) { p.heard <- d })
+		p.med.run(ctx, p.audio, p.audio)
 	}()
 }
 
@@ -513,6 +520,59 @@ func testCallFromModem(t *testing.T, secure bool) {
 	r.modem.untouched(t)
 	// The log tells how many keys went each way, not which.
 	eventually(t, "the keys to be counted", func() bool { return r.log.has("keys_sent=1 keys_received=1") })
+}
+
+// What the trunk plays before it answers is not for the caller, and what
+// it says while the modem answers is.
+func TestAudioBeforeTheModemAnswers(t *testing.T) {
+	r := newRig(t, false)
+	r.modem.answers = make(chan struct{})
+	r.modem.set(modem.Call{Index: 1, State: modem.Incoming, Number: "1"})
+	in := within(t, r.invites, "INVITE")
+	med, err := newMedia()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer med.close()
+	answer, err := med.accept(in.Offer, "127.0.0.1", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seq := uint16(0)
+	say := func(level int16) {
+		for range 10 {
+			p := rtp.Packet{Sequence: seq, Timestamp: uint32(seq) * frame, SSRC: 1, Payload: make([]byte, frame)}
+			for i := range p.Payload {
+				p.Payload[i] = g711.EncodeUlaw(level)
+			}
+			med.rtp.WriteToUDP(p.Append(nil), med.remote.Load())
+			seq++
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+	say(8700) // a ringing tone
+	call, err := in.Answer(answer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.modem.expect(t, "answer")
+	say(-4700)
+	close(r.modem.answers)
+	line := within(t, r.audio, "audio to open")
+	eventually(t, "what was said while the modem answered", func() bool { return line.hears(-4700) })
+	for range 3 {
+		say(-4700)
+	}
+	if line.hears(8700) {
+		t.Error("the caller hears what was played before the call was answered")
+	}
+	call.Bye(context.Background())
+	eventually(t, "the line to be free", func() bool { return r.gw.current() == nil })
+	// The delay is made up from the start, not after it was taken for that
+	// of the network.
+	if r.log.has("shortened=0") {
+		t.Error("what waited for the modem stays late")
+	}
 }
 
 func TestCallFromModem(t *testing.T)          { testCallFromModem(t, false) }

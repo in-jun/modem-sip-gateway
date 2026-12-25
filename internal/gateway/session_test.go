@@ -39,17 +39,19 @@ func (m *media) addr() *net.UDPAddr {
 
 // hear has the session receive the packets and returns the digits.
 func hear(m *media, from *net.UDPConn, packets []rtp.Packet) string {
-	var digits []byte
-	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() { defer wg.Done(); m.receive(m.rtp, func(d byte) { digits = append(digits, d) }) }()
+	m.listen()
 	for _, p := range packets {
 		from.WriteToUDP(p.Append(nil), m.addr())
 		time.Sleep(time.Millisecond)
 	}
 	time.Sleep(50 * time.Millisecond)
 	m.close()
-	wg.Wait()
+	m.receivers.Wait()
+	close(m.tones)
+	var digits []byte
+	for d := range m.tones {
+		digits = append(digits, d)
+	}
 	return string(digits)
 }
 
@@ -108,7 +110,7 @@ func TestLastReport(t *testing.T) {
 	c := &paced{}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	m.run(ctx, c, &paced{}, func(byte) {})
+	m.run(ctx, c, &paced{})
 	buf := make([]byte, 1500)
 	last := uint32(0)
 	for {

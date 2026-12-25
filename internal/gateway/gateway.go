@@ -482,11 +482,18 @@ func (g *Gateway) invite(c *call, log *slog.Logger) (*sip.Call, *media, error) {
 	}
 	log.Debug("session description received", "sdp", string(sc.RemoteSDP))
 	med.signalling = sc.Source
-	if err := med.apply(sc.RemoteSDP, g.cfg.SRTP); err != nil {
+	// The caller is connected from here on: what the trunk played before,
+	// such as a ringing tone, is not for them. What it says now is, though
+	// the modem has yet to answer.
+	if err = med.forget(); err == nil {
+		err = med.apply(sc.RemoteSDP, g.cfg.SRTP)
+	}
+	if err != nil {
 		g.bye(sc, log)
 		med.close()
 		return nil, nil, err
 	}
+	med.listen()
 	return sc, med, nil
 }
 
@@ -687,6 +694,7 @@ func (g *Gateway) toModem(c *call, m Modem, in *sip.Incoming) {
 			return
 		}
 	}
+	med.listen()
 	g.bridge(c, m, med, sc, log)
 }
 
@@ -755,14 +763,13 @@ func (g *Gateway) bridge(c *call, m Modem, med *media, sc *sip.Call, log *slog.L
 		case <-ctx.Done():
 		}
 	}()
-	toModem := make(chan byte, toneQueue)
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
 		for {
 			select {
-			case d := <-toModem:
+			case d := <-med.tones:
 				if err := m.SendTone(ctx, d); err != nil && ctx.Err() == nil {
 					log.Warn("sending a tone failed", "error", err.Error())
 				}
@@ -774,12 +781,7 @@ func (g *Gateway) bridge(c *call, m Modem, med *media, sc *sip.Call, log *slog.L
 	log.Info("call connected", "codec", med.codec.Name, "srtp", med.out != nil)
 	g.report(c, Answered, "")
 	started := time.Now()
-	err = med.run(ctx, capture, playback, func(d byte) {
-		select {
-		case toModem <- d:
-		default:
-		}
-	})
+	err = med.run(ctx, capture, playback)
 	cancel()
 	wg.Wait()
 	packets, source, played, keysOut, keysIn := med.stats()

@@ -30,6 +30,9 @@ const (
 	held    = 100
 	// quiet is after how many concealed samples nothing is heard any more.
 	quiet = 6 * Tick
+	// hush is the mean power up to which there is nothing to hear: 60 dB
+	// below full scale.
+	hush = 1 << 30 / 1e6
 )
 
 // Stats counts what a Buffer did.
@@ -125,6 +128,7 @@ func (b *Buffer) tick(out []int16, at time.Time) {
 			return
 		}
 		b.started, b.next = true, b.first()
+		b.skip(at)
 	}
 	b.take()
 	if len(b.ready) < Tick {
@@ -158,6 +162,30 @@ func (b *Buffer) tick(out []int16, at time.Time) {
 	copy(b.given[:], out)
 	b.plc.Good(out)
 	b.concealed = 0
+}
+
+// skip leaves out the silence at the start of audio that has waited for
+// longer than it has to: the time before somebody speaks is the time to
+// make up a delay (RFC 3551 section 4.1).
+func (b *Buffer) skip(at time.Time) {
+	soonest := b.late.soonest()
+	for {
+		p, ok := b.packets[b.next]
+		after := b.next + int64(len(p))
+		if !ok || !silent(p) || soonest.behind(after-plc.Delay, at) < b.late.wait {
+			return
+		}
+		delete(b.packets, b.next)
+		b.next = after
+	}
+}
+
+func silent(samples []int16) bool {
+	sum := 0.0
+	for _, s := range samples {
+		sum += float64(s) * float64(s)
+	}
+	return sum <= hush*float64(len(samples))
 }
 
 // first returns the earliest time of a packet.
