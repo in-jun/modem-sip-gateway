@@ -340,6 +340,8 @@ type clientTx struct {
 	resp chan *Message
 	done chan struct{} // closed with the final response
 
+	other bool // the request is for somebody other than the server
+
 	mu          sync.Mutex
 	provisional bool
 	final       bool
@@ -623,8 +625,8 @@ func (tx *clientTx) wait(ctx context.Context, onProvisional func(*Message)) (*Me
 }
 
 // roundTrip sends req to the server and returns the final response, answering
-// one digest challenge. nextSeq gives the CSeq number for the repeated
-// request.
+// one digest challenge of the server's: the password is for no other. nextSeq
+// gives the CSeq number for the repeated request.
 func (ua *UA) roundTrip(ctx context.Context, req *Message, nextSeq func() uint32, onTx func(*clientTx), onProvisional func(*Message)) (*Message, error) {
 	return ua.exchange(ctx, ua.send, req, nextSeq, onTx, onProvisional)
 }
@@ -643,7 +645,7 @@ func (ua *UA) exchange(ctx context.Context, send func(context.Context, *Message,
 		if err != nil {
 			return nil, err
 		}
-		if (resp.Status != 401 && resp.Status != 407) || ua.cfg.Password == "" || attempt >= 2 {
+		if (resp.Status != 401 && resp.Status != 407) || ua.cfg.Password == "" || tx.other || attempt >= 2 {
 			return resp, nil
 		}
 		challengeHeader, answerHeader := "WWW-Authenticate", "Authorization"

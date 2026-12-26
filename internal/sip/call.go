@@ -143,6 +143,7 @@ func (d *Call) send(ctx context.Context, req *Message, branch string) (*clientTx
 		if c, err = d.ua.reach(ctx, a.URI, d.Source, flow); err == nil && !c.outbound {
 			var tx *clientTx
 			if tx, err = d.ua.sendOver(c, req, branch); err == nil {
+				tx.other = c != flow && !c.remoteIP().Equal(d.Source)
 				return tx, nil
 			}
 		}

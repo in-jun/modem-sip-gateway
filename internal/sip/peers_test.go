@@ -27,7 +27,12 @@ type streamServer struct {
 
 func newStreamServer(t *testing.T) *streamServer {
 	t.Helper()
-	l, err := net.Listen("tcp", "127.0.0.1:0")
+	return newStreamServerAt(t, "127.0.0.1")
+}
+
+func newStreamServerAt(t *testing.T, ip string) *streamServer {
+	t.Helper()
+	l, err := net.Listen("tcp", ip+":0")
 	if err != nil {
 		t.Fatal(err)
 	}

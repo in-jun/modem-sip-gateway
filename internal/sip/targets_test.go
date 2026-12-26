@@ -133,6 +133,56 @@ func TestByeGoesToTheTargetOverUDP(t *testing.T) {
 	closed(t, call.Done(), "the end of the call")
 }
 
+// The password is the server's, at whichever port of its address. Another peer
+// that asks for it is given nothing that it could be guessed from.
+func TestChallengeToBye(t *testing.T) {
+	server := newStreamServer(t)
+	s := newSide(t, Config{Transport: "tcp", Server: server.addr, Username: "a", Password: "secret"})
+	for name, peer := range map[string]*streamServer{"server": server, "port": newStreamServer(t), "other": newStreamServerAt(t, "127.0.0.2")} {
+		call := answerBy(t, s, server, Header{"Contact", "<sip:2@" + peer.addr + ">"})
+		expect(t, peer, ACK)
+		go call.Bye(context.Background())
+		refused := expect(t, peer, BYE).Response(401, "Unauthorized", "")
+		refused.Add("WWW-Authenticate", NewAuthenticator("r", "a", "secret").Challenges(false)[1])
+		peer.send(refused)
+		var given string
+		select {
+		case <-call.Done():
+		case again := <-peer.got:
+			given = again.Get("Authorization")
+			peer.send(again.Response(200, "OK", ""))
+			closed(t, call.Done(), "the end of the call")
+		}
+		if (given == "") != (name == "other") {
+			t.Errorf("%s was given %q", name, given)
+		}
+	}
+}
+
+// The server is known by the address it is configured with too, when its calls
+// come from another.
+func TestChallengeByAServerOfTwoAddresses(t *testing.T) {
+	server := newRawPeer(t)
+	at := fmt.Sprintf("127.0.0.1:%d", server.port())
+	s := newSide(t, Config{Transport: "udp", Server: at, Username: "a", Password: "secret"})
+	call := &Call{ua: s.ua, callID: "two", local: "<sip:a@test>;tag=l", remote: "<sip:1@test>;tag=r", target: "sip:1@" + at,
+		Source: net.IPv4(127, 0, 0, 2), done: make(chan struct{})}
+	go call.bye(context.Background())
+	bye, from := server.next(2 * time.Second)
+	if bye == nil {
+		t.Fatal("no BYE")
+	}
+	refused := bye.Response(401, "Unauthorized", "")
+	refused.Add("WWW-Authenticate", NewAuthenticator("r", "a", "secret").Challenges(false)[1])
+	server.conn.WriteToUDP(refused.Marshal(), from)
+	again, _ := server.next(2 * time.Second)
+	if again == nil || again.Get("Authorization") == "" {
+		t.Fatalf("got %v, without credentials", again)
+	}
+	server.conn.WriteToUDP(again.Response(200, "OK", "").Marshal(), from)
+	closed(t, call.Done(), "the end of the call")
+}
+
 // A peer that is not where it says is reached through the server.
 func TestTargetThatDoesNotAnswer(t *testing.T) {
 	server := newStreamServer(t)
